@@ -1,0 +1,432 @@
+use super::digest;
+use super::ingest::{decimal, ipv4, prefix};
+use super::model::MAX_INPUT_BYTES;
+
+pub const PROFILE: &str = "ios-xe-ipv4-default";
+const MAX_LINES: usize = 16384;
+const MAX_LINE_BYTES: usize = 4096;
+
+enum Phase {
+    Start,
+    Legend,
+    Table,
+    End,
+}
+
+#[derive(Clone, Copy)]
+struct RoutePrefix<'a> {
+    line: usize,
+    code: &'static str,
+    prefix: &'a str,
+}
+
+struct Context<'a> {
+    origin: RoutePrefix<'a>,
+    has_path: bool,
+}
+
+struct Path<'a> {
+    distance: &'a str,
+    metric: &'a str,
+    next_hop: &'a str,
+    interface: &'a str,
+}
+
+pub fn inspect(text: &str) -> Result<String, String> {
+    if text.len() > MAX_INPUT_BYTES || !text.is_ascii() {
+        return Err(String::from("capture must be ASCII and at most 1 MiB"));
+    }
+    let mut phase = Phase::Start;
+    let mut echo = false;
+    let mut context = None;
+    let mut report = format!(
+        "rattle-rib\t1\t{}\ncapture\t{}\t{}\n",
+        PROFILE,
+        text.len(),
+        digest::sha256(text.as_bytes())
+    );
+
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        if line > MAX_LINES || raw.len() > MAX_LINE_BYTES {
+            return Err(at(line, "capture exceeds physical record limit"));
+        }
+        let trimmed = raw.trim_ascii();
+        if trimmed.starts_with("Routing Table:")
+            || trimmed.starts_with("IP Route Table for VRF")
+            || trimmed.starts_with("IP routing table name is")
+        {
+            return Err(at(line, "routing scope outside the default IPv4 profile"));
+        }
+        if (trimmed.starts_with('%')
+            && !(matches!(phase, Phase::Legend) && trimmed.starts_with("% - ")))
+            || trimmed.starts_with("Invalid input detected")
+            || trimmed.starts_with("Ambiguous command")
+            || trimmed.starts_with("Incomplete command")
+        {
+            return Err(at(line, "device reported a command error"));
+        }
+        if matches!(phase, Phase::End) && !trimmed.is_empty() {
+            return Err(at(line, "unexpected content after terminal prompt"));
+        }
+        let command = match prompt_command(trimmed) {
+            Some(command) => Some(command),
+            None if trimmed.starts_with("show ip route")
+                || trimmed.starts_with("Routing entry for ") =>
+            {
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if let Some(command) = command {
+            if command.is_empty() && matches!(phase, Phase::Table) {
+                finish_context(&mut report, &mut context);
+                phase = Phase::End;
+                continue;
+            }
+            if command == "show ip route"
+                && !echo
+                && matches!(phase, Phase::Start)
+                && physical_text(raw)
+            {
+                echo = true;
+                continue;
+            }
+            return Err(at(
+                line,
+                "expected a single unfiltered show ip route capture",
+            ));
+        }
+        if let Some(legend) = trimmed.strip_prefix("Codes:") {
+            let words: Vec<&str> = legend.split_ascii_whitespace().collect();
+            if !matches!(phase, Phase::Start) || !legend_entry(&words) || !physical_text(raw) {
+                return Err(at(line, "invalid or repeated route code legend"));
+            }
+            phase = Phase::Legend;
+            continue;
+        }
+        if trimmed.starts_with("Gateway of last resort") {
+            if !matches!(phase, Phase::Legend) || !gateway_banner(trimmed) || !physical_text(raw) {
+                return Err(at(line, "invalid or repeated gateway banner"));
+            }
+            phase = Phase::Table;
+            continue;
+        }
+        if raw.contains("--More--") {
+            finish_context(&mut report, &mut context);
+            withhold(&mut report, line, "pagination");
+            continue;
+        }
+        if !physical_text(raw) {
+            finish_context(&mut report, &mut context);
+            withhold(&mut report, line, "invalid-physical-line");
+            continue;
+        }
+        if trimmed.is_empty() {
+            finish_context(&mut report, &mut context);
+            continue;
+        }
+
+        let words: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        match phase {
+            Phase::Start => return Err(at(line, "expected route code legend")),
+            Phase::Legend if indented && legend_entry(&words) => {}
+            Phase::Legend => withhold(&mut report, line, "unexpected-before-banner"),
+            Phase::Table => read_record(&mut report, &mut context, &words, indented, line),
+            Phase::End => {}
+        }
+    }
+    if !matches!(phase, Phase::Table | Phase::End) {
+        return Err(String::from(
+            "capture requires a route code legend and gateway banner",
+        ));
+    }
+    finish_context(&mut report, &mut context);
+    report.push_str("coverage\tpartial\n");
+    Ok(report)
+}
+
+fn at(line: usize, reason: &str) -> String {
+    format!("line {}: {}", line, reason)
+}
+
+fn physical_text(raw: &str) -> bool {
+    raw.as_bytes()
+        .iter()
+        .all(|byte| matches!(*byte, b'\t' | b' '..=b'~'))
+}
+
+fn prompt_command(text: &str) -> Option<&str> {
+    let (prompt, tail) = text.split_once('#').or_else(|| text.split_once('>'))?;
+    if prompt.is_empty()
+        || !prompt.as_bytes().iter().all(|byte| {
+            matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'_' | b'.' | b'-' | b':' | b'/' | b'(' | b')')
+        })
+    {
+        return None;
+    }
+    Some(tail.trim_ascii())
+}
+
+fn gateway_banner(text: &str) -> bool {
+    if text == "Gateway of last resort is not set" {
+        return true;
+    }
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        [
+            "Gateway",
+            "of",
+            "last",
+            "resort",
+            "is",
+            gateway,
+            "to",
+            "network",
+            network,
+        ] => ipv4(gateway).is_ok() && (ipv4(network).is_ok() || canonical_prefix(network)),
+        _ => false,
+    }
+}
+
+fn legend_entry(words: &[&str]) -> bool {
+    match words {
+        [code, "-", _, ..] => code.len() <= 3 && code.as_bytes().iter().all(|byte| {
+            matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'+' | b'%')
+        }),
+        _ => false,
+    }
+}
+
+fn canonical_prefix(text: &str) -> bool {
+    match text.split_once('/') {
+        Some((_, length)) => !(length.len() > 1 && length.starts_with('0')) && prefix(text).is_ok(),
+        None => false,
+    }
+}
+
+fn subnet_heading(words: &[&str]) -> bool {
+    match words {
+        [network, "is", "subnetted,", count, "subnets"] => {
+            canonical_prefix(network) && decimal(count, u32::MAX).is_some()
+        }
+        [
+            network,
+            "is",
+            "variably",
+            "subnetted,",
+            count,
+            "subnets,",
+            masks,
+            "masks",
+        ] => {
+            canonical_prefix(network)
+                && decimal(count, u32::MAX).is_some()
+                && decimal(masks, u32::MAX).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn read_record<'a>(
+    report: &mut String,
+    context: &mut Option<Context<'a>>,
+    words: &[&'a str],
+    indented: bool,
+    line: usize,
+) {
+    if indented && words[0].starts_with('[') {
+        if let Some(current) = context {
+            if let Some(path) = via_path(words) {
+                add_path(report, line, current.origin, path);
+                current.has_path = true;
+                return;
+            }
+            finish_context(report, context);
+            withhold(report, line, "malformed-continuation");
+            return;
+        }
+        withhold(report, line, "orphan-continuation");
+        return;
+    }
+    finish_context(report, context);
+    if indented && subnet_heading(words) {
+        return;
+    }
+    let (code, fields) = match words {
+        ["O", "IA", fields @ ..] => ("O-IA", fields),
+        ["O", "E1", fields @ ..] => ("O-E1", fields),
+        ["O", "E2", fields @ ..] => ("O-E2", fields),
+        ["C", fields @ ..] => ("C", fields),
+        ["L", fields @ ..] => ("L", fields),
+        ["S", fields @ ..] => ("S", fields),
+        ["S*", fields @ ..] => ("S*", fields),
+        ["O", fields @ ..] => ("O", fields),
+        ["B", fields @ ..] => ("B", fields),
+        _ => {
+            withhold(report, line, "unsupported-record");
+            return;
+        }
+    };
+    let (destination, tail) = match fields {
+        [destination, tail @ ..] if canonical_prefix(destination) => (*destination, tail),
+        _ => {
+            withhold(report, line, "unsupported-prefix");
+            return;
+        }
+    };
+    let origin = RoutePrefix {
+        line,
+        code,
+        prefix: destination,
+    };
+    let direct = matches!(code, "C" | "L" | "S" | "S*");
+    match tail {
+        ["is", "directly", "connected,", interface] if direct && interface_name(interface) => {
+            add_path(
+                report,
+                line,
+                origin,
+                Path {
+                    distance: "-",
+                    metric: "-",
+                    next_hop: "-",
+                    interface,
+                },
+            );
+            return;
+        }
+        _ => {}
+    }
+    if matches!(code, "C" | "L") {
+        withhold(report, line, "unsupported-path");
+        return;
+    }
+    if tail.is_empty() {
+        *context = Some(Context {
+            origin,
+            has_path: false,
+        });
+    } else if let Some(path) = via_path(tail) {
+        add_path(report, line, origin, path);
+        *context = Some(Context {
+            origin,
+            has_path: true,
+        });
+    } else {
+        withhold(report, line, "unsupported-path");
+    }
+}
+
+fn via_path<'a>(words: &[&'a str]) -> Option<Path<'a>> {
+    let [cost, "via", next, extras @ ..] = words else {
+        return None;
+    };
+    let cost = cost.strip_prefix('[')?.strip_suffix(']')?;
+    let (distance, metric) = cost.split_once('/')?;
+    decimal(distance, 255)?;
+    decimal(metric, u32::MAX)?;
+    let interface;
+    let next_hop;
+    if extras.is_empty() {
+        next_hop = *next;
+        interface = "-";
+    } else {
+        next_hop = next.strip_suffix(',')?;
+        interface = match extras {
+            [value] if age(value) => "-",
+            [value] if interface_name(value) => *value,
+            [time, value] if age(time.strip_suffix(',')?) && interface_name(value) => *value,
+            _ => return None,
+        };
+    }
+    ipv4(next_hop).ok()?;
+    Some(Path {
+        distance,
+        metric,
+        next_hop,
+        interface,
+    })
+}
+
+fn interface_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && matches!(bytes[0], b'A'..=b'Z' | b'a'..=b'z')
+        && bytes.iter().any(|byte| matches!(*byte, b'0'..=b'9'))
+        && bytes.iter().all(|byte| {
+            matches!(*byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':')
+        })
+}
+
+fn age(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(':').collect();
+    match parts.as_slice() {
+        [hours, minutes, seconds] => {
+            decimal(hours, 9999).is_some()
+                && minutes.len() == 2
+                && seconds.len() == 2
+                && decimal(minutes, 59).is_some()
+                && decimal(seconds, 59).is_some()
+        }
+        _ => compact_age(text),
+    }
+}
+
+fn compact_age(text: &str) -> bool {
+    let mut previous_unit = 6;
+    let mut digits = 0;
+    for &byte in text.as_bytes() {
+        let unit = match byte {
+            b'0'..=b'9' => {
+                digits += 1;
+                if digits > 4 {
+                    return false;
+                }
+                continue;
+            }
+            b'w' => 5,
+            b'd' => 4,
+            b'h' => 3,
+            b'm' => 2,
+            b's' => 1,
+            _ => return false,
+        };
+        if digits == 0 || unit >= previous_unit {
+            return false;
+        }
+        previous_unit = unit;
+        digits = 0;
+    }
+    previous_unit < 6 && digits == 0
+}
+
+fn add_path(report: &mut String, line: usize, origin: RoutePrefix<'_>, path: Path<'_>) {
+    report.push_str(&format!(
+        "route\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        line,
+        origin.line,
+        origin.code,
+        origin.prefix,
+        path.distance,
+        path.metric,
+        path.next_hop,
+        path.interface
+    ));
+}
+
+fn finish_context(report: &mut String, context: &mut Option<Context<'_>>) {
+    if let Some(previous) = context.take() {
+        if !previous.has_path {
+            withhold(report, previous.origin.line, "missing-path");
+        }
+    }
+}
+
+fn withhold(report: &mut String, line: usize, reason: &str) {
+    report.push_str(&format!("withheld\t{}\t{}\n", line, reason));
+}

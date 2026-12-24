@@ -339,7 +339,7 @@ fn identifier(value: &str) -> Result<String, &'static str> {
     Ok(String::from(value))
 }
 
-fn decimal(text: &str, max: u32) -> Option<u32> {
+pub(crate) fn decimal(text: &str, max: u32) -> Option<u32> {
     if text.is_empty() {
         return None;
     }
@@ -357,7 +357,7 @@ fn decimal(text: &str, max: u32) -> Option<u32> {
     Some(number)
 }
 
-fn ipv4(text: &str) -> Result<u32, &'static str> {
+pub(crate) fn ipv4(text: &str) -> Result<u32, &'static str> {
     let mut address = 0u32;
     let mut count = 0;
     for part in text.split('.') {
@@ -374,7 +374,7 @@ fn ipv4(text: &str) -> Result<u32, &'static str> {
     Ok(address)
 }
 
-fn prefix(text: &str) -> Result<Prefix, &'static str> {
+pub(crate) fn prefix(text: &str) -> Result<Prefix, &'static str> {
     let mut parts = text.split('/');
     let address = ipv4(parts.next().ok_or("invalid CIDR")?)?;
     let length = decimal(parts.next().ok_or("invalid CIDR")?, 32).ok_or("invalid CIDR")?;

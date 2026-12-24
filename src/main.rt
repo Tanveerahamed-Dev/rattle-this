@@ -10,13 +10,16 @@ mod ingest;
 mod model;
 mod report;
 mod revision;
+mod rib;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod revision_tests;
+#[cfg(test)]
+mod rib_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS";
+const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE";
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -57,6 +60,12 @@ fn reconcile_inputs(paths: [&str; 3], targets_path: &str, plan_path: Option<&str
 fn run(args: &[String]) -> Result<String, String> {
     match args {
         [command] if command == "--help" || command == "-h" => Ok(format!("{}\n", USAGE)),
+        [command, profile, path] if command == "inspect-rib" => {
+            if profile != rib::PROFILE {
+                return Err(String::from("expected RIB profile ios-xe-ipv4-default"));
+            }
+            rib::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
+        }
         [command, snapshot_path, targets_path] if command == "explain" => {
             let snapshot = load_snapshot(snapshot_path)?;
             let targets = load_targets(targets_path)?;
