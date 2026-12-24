@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "rattle_this",
+    deps = ["@rattle//library/std"],
+)
+
+alias(
+    name = "rattle-this",
+    actual = ":rattle_this",
+)
+
+rattle_test(
+    name = "rattle_this_test",
+    crate = ":rattle_this",
+)

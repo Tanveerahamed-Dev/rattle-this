@@ -1,0 +1,319 @@
+use super::engine::{evaluate, Outcome, Trace};
+use super::ingest::{parse_snapshot, parse_targets};
+use super::report::{compare, explain};
+
+const BASE: &str = "rattle-snapshot 1 baseline
+node access
+node hub
+node core
+node bypass
+endpoint station 192.0.2.10 access shared
+endpoint ledger 198.51.100.22 core shared
+endpoint observer 198.51.100.33 hub shared
+policy access shared permit
+policy hub shared permit
+policy core shared permit
+policy bypass shared deny
+routes access shared
+route access shared 198.51.100.0/24 hub
+link access hub
+routes hub shared
+route hub shared 198.51.100.0/24 core
+link hub core
+";
+
+const LEDGER: &str = "rattle-targets 1
+flow ledger-https station ledger tcp 443 permit
+";
+
+const WITHOUT_ROUTE_COVERAGE: &str = "rattle-snapshot 1 partial
+node access
+node core
+endpoint station 192.0.2.10 access shared
+endpoint ledger 198.51.100.22 core shared
+endpoint observer 198.51.100.33 core shared
+policy access shared permit
+policy core shared permit
+route access shared 198.51.100.0/24 core
+link access core
+";
+
+fn with_facts(additional_facts: &str) -> String {
+    let mut text = String::from(BASE);
+    text.push_str(additional_facts);
+    text
+}
+
+fn trace(snapshot: &str, targets: &str) -> Trace {
+    let snapshot = parse_snapshot(snapshot).unwrap();
+    let flows = parse_targets(targets).unwrap();
+    evaluate(&snapshot, &flows[0])
+}
+
+#[test]
+fn reachable_path_references_endpoint_and_hop_evidence() {
+    let trace = trace(BASE, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Reachable);
+    assert_eq!(trace.source_line, Some(6));
+    assert_eq!(trace.destination_line, Some(7));
+    assert_eq!(trace.branches.len(), 1);
+    let hops = &trace.branches[0].hops;
+    assert_eq!(hops.len(), 3);
+    assert!(hops[0].node.as_str() == "access");
+    assert!(hops[1].node.as_str() == "hub");
+    assert!(hops[2].node.as_str() == "core");
+    assert_eq!(hops[0].policy_line, Some(9));
+    assert_eq!(hops[0].route_table_line, Some(13));
+    assert_eq!(hops[0].route_line, Some(14));
+    assert_eq!(hops[0].link_line, Some(15));
+    assert_eq!(hops[2].policy_line, Some(11));
+    assert!(hops[2].route_line.is_none());
+}
+
+#[test]
+fn first_matching_rule_uses_sequence_order_and_service() {
+    let snapshot = with_facts("rule hub shared 30 permit 0.0.0.0/0 0.0.0.0/0 any any
+rule hub shared 10 deny 192.0.2.0/24 198.51.100.22/32 tcp 443
+rule hub shared 5 permit 192.0.2.0/24 198.51.100.22/32 tcp 22
+");
+    let denied = trace(&snapshot, LEDGER);
+    assert_eq!(denied.outcome, Outcome::Blocked);
+    assert_eq!(denied.branches[0].hops.len(), 2);
+    let final_hop = &denied.branches[0].hops[1];
+    assert_eq!(final_hop.policy_line, Some(20));
+    assert!(final_hop.route_line.is_none());
+
+    let other_service = trace(&snapshot, "rattle-targets 1
+flow ledger-ssh station ledger tcp 22 permit
+");
+    assert_eq!(other_service.outcome, Outcome::Reachable);
+    assert_eq!(other_service.branches[0].hops[1].policy_line, Some(21));
+}
+
+#[test]
+fn longest_prefix_excludes_less_specific_egress() {
+    let snapshot = with_facts("route access shared 198.51.100.22/32 bypass
+link access bypass
+");
+    let trace = trace(&snapshot, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Blocked);
+    assert_eq!(trace.branches.len(), 1);
+    let hops = &trace.branches[0].hops;
+    assert_eq!(hops[0].route_line, Some(19));
+    assert_eq!(hops[0].link_line, Some(20));
+    assert!(hops[1].node.as_str() == "bypass");
+}
+
+#[test]
+fn equal_prefix_paths_preserve_permit_and_deny_branches() {
+    let snapshot = with_facts("route access shared 198.51.100.0/24 bypass
+link access bypass
+");
+    let trace = trace(&snapshot, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Mixed);
+    assert_eq!(trace.branches.len(), 2);
+    assert!(trace.branches.iter().any(|branch| branch.outcome == Outcome::Reachable));
+    assert!(trace.branches.iter().any(|branch| branch.outcome == Outcome::Blocked));
+}
+
+#[test]
+fn missing_link_keeps_an_equal_prefix_path_indeterminate() {
+    let snapshot = with_facts("route access shared 198.51.100.0/24 bypass\n");
+    let trace = trace(&snapshot, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    assert_eq!(trace.branches.len(), 2);
+    let unknown = trace.branches.iter().find(|branch| branch.outcome == Outcome::Unknown).unwrap();
+    assert_eq!(unknown.hops[0].route_line, Some(19));
+    assert!(unknown.hops[0].link_line.is_none());
+}
+
+#[test]
+fn path_limit_cannot_turn_a_partial_walk_into_a_final_result() {
+    let mut snapshot = String::from(BASE);
+    for index in 0..256 {
+        snapshot.push_str(&format!("node edge-{}
+policy edge-{} shared deny
+route access shared 198.51.100.0/24 edge-{}
+link access edge-{}
+", index, index, index, index));
+    }
+    let trace = trace(&snapshot, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    assert!(trace.branches.iter().any(|branch| branch.reason == "path-limit"));
+    assert!(trace.branches.iter().any(|branch| branch.outcome == Outcome::Blocked));
+}
+
+#[test]
+fn hop_limit_preserves_terminal_delivery_and_marks_onward_walk_unknown() {
+    let mut snapshot = String::from("rattle-snapshot 1 spine
+endpoint station 192.0.2.10 edge-0 shared
+endpoint near 198.51.100.31 edge-31 shared
+endpoint far 198.51.100.32 edge-32 shared
+");
+    for index in 0..33 {
+        snapshot.push_str(&format!("node edge-{}
+policy edge-{} shared permit
+", index, index));
+        if index < 32 {
+            snapshot.push_str(&format!("routes edge-{} shared
+route edge-{} shared 198.51.100.0/24 edge-{}
+link edge-{} edge-{}
+", index, index, index + 1, index, index + 1));
+        }
+    }
+    let near = trace(&snapshot, "rattle-targets 1
+flow near-https station near tcp 443 permit
+");
+    assert_eq!(near.outcome, Outcome::Reachable);
+    assert_eq!(near.branches[0].hops.len(), 32);
+
+    let far = trace(&snapshot, "rattle-targets 1
+flow far-https station far tcp 443 permit
+");
+    assert_eq!(far.outcome, Outcome::Unknown);
+    assert_eq!(far.branches[0].reason, "hop-limit");
+    assert_eq!(far.branches[0].hops.len(), 32);
+}
+
+#[test]
+fn incomplete_route_table_cannot_establish_reachability() {
+    let trace = trace(WITHOUT_ROUTE_COVERAGE, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    assert!(trace.branches[0].hops[0].route_table_line.is_none());
+}
+
+#[test]
+fn missing_policy_cannot_establish_delivery() {
+    let snapshot = with_facts("node annex
+endpoint archive 198.51.100.40 annex shared
+route hub shared 198.51.100.40/32 annex
+link hub annex
+");
+    let trace = trace(&snapshot, "rattle-targets 1
+flow archive-https station archive tcp 443 permit
+");
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    let hops = &trace.branches[0].hops;
+    assert!(hops[2].node.as_str() == "annex");
+    assert!(hops[2].policy_line.is_none());
+}
+
+#[test]
+fn absent_route_in_complete_table_is_blocked() {
+    let snapshot = with_facts("endpoint archive 203.0.113.40 core shared\n");
+    let trace = trace(&snapshot, "rattle-targets 1
+flow archive-https station archive tcp 443 permit
+");
+    assert_eq!(trace.outcome, Outcome::Blocked);
+    let hops = &trace.branches[0].hops;
+    assert_eq!(hops.len(), 1);
+    assert_eq!(hops[0].route_table_line, Some(13));
+    assert!(hops[0].route_line.is_none());
+}
+
+#[test]
+fn a_directed_forwarding_cycle_is_indeterminate() {
+    let snapshot = with_facts("route hub shared 198.51.100.22/32 access
+link hub access
+");
+    let trace = trace(&snapshot, LEDGER);
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    assert_eq!(trace.branches.len(), 1);
+    assert_eq!(trace.branches[0].hops[1].route_line, Some(19));
+    assert_eq!(trace.branches[0].hops[1].link_line, Some(20));
+}
+
+#[test]
+fn overlapping_address_in_another_vrf_does_not_inherit_shared_reachability() {
+    let snapshot = with_facts("endpoint isolated 198.51.100.22 core isolated\n");
+    let trace = trace(&snapshot, "rattle-targets 1
+flow isolated-https station isolated tcp 443 permit
+");
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    assert_eq!(trace.source_line, Some(6));
+    assert_eq!(trace.destination_line, Some(19));
+}
+
+#[test]
+fn invalid_snapshot_facts_are_rejected() {
+    assert!(parse_snapshot(&with_facts("node access\n")).is_err());
+    assert!(parse_snapshot(&with_facts("route access shared 198.51.100.22/24 bypass\n")).is_err());
+    assert!(parse_snapshot(&with_facts("route access shared 198.51.100.0/24 hub\n")).is_err());
+    assert!(parse_snapshot(&with_facts("endpoint clone 192.0.2.10 access shared\n")).is_err());
+    assert!(parse_snapshot(&with_facts("policy absent shared permit\n")).is_err());
+    assert!(parse_snapshot(&with_facts("link hub core unexpected\n")).is_err());
+}
+
+#[test]
+fn invalid_targets_are_rejected() {
+    assert!(parse_targets("rattle-targets 1\n# no approved targets\n").is_err());
+    assert!(parse_targets("rattle-targets 2\nflow one station ledger tcp 443 permit\n").is_err());
+    assert!(parse_targets("rattle-targets 1\nflow one station ledger icmp 443 permit\n").is_err());
+    assert!(parse_targets("rattle-targets 1\nflow one station ledger tcp 0 permit\n").is_err());
+    assert!(parse_targets("rattle-targets 1\nflow one station ledger udp 65536 permit\n").is_err());
+    assert!(parse_targets("rattle-targets 1
+flow one station ledger tcp 443 permit
+flow one station observer tcp 443 deny
+").is_err());
+}
+
+#[test]
+fn comparison_identifies_affected_flow_and_preserves_indeterminate_evidence() {
+    let before = parse_snapshot(BASE).unwrap();
+    let after = parse_snapshot(&with_facts(
+        "rule hub shared 10 deny 192.0.2.0/24 198.51.100.22/32 tcp 443\n",
+    )).unwrap();
+    let targets = parse_targets("rattle-targets 1
+flow ledger-https station ledger tcp 443 permit
+flow observer-https station observer tcp 443 permit
+flow pending-https station pending tcp 443 permit
+").unwrap();
+    let report = compare(&before, &after, &targets);
+    assert_eq!(report, compare(&before, &after, &targets));
+    assert_eq!(explain(&before, &targets), explain(&before, &targets));
+    assert!(report.contains("change\tledger-https\tpermit\treachable\tblocked\tregression"));
+    assert!(report.contains("change\tobserver-https\tpermit\treachable\treachable\tunchanged-match"));
+    assert!(report.contains("change\tpending-https\tpermit\tunknown\tunknown\tindeterminate"));
+    assert!(report.contains("decision\tbefore\thold\n"));
+    assert!(report.contains("decision\tafter\tblock\n"));
+}
+
+#[test]
+fn summary_changes_from_clear_to_block_or_hold_with_the_evidence() {
+    let before = parse_snapshot(BASE).unwrap();
+    let blocked = parse_snapshot(&with_facts(
+        "rule hub shared 10 deny 192.0.2.0/24 198.51.100.22/32 tcp 443\n",
+    )).unwrap();
+    let partial = parse_snapshot(WITHOUT_ROUTE_COVERAGE).unwrap();
+    let targets = parse_targets("rattle-targets 1
+flow ledger-https station ledger tcp 443 permit
+flow observer-https station observer tcp 443 permit
+").unwrap();
+
+    let regression = compare(&before, &blocked, &targets);
+    assert!(regression.contains("decision\tbefore\tclear\n"));
+    assert!(regression.contains("decision\tafter\tblock\n"));
+
+    let unresolved = compare(&before, &partial, &targets);
+    assert!(unresolved.contains("decision\tbefore\tclear\n"));
+    assert!(unresolved.contains("decision\tafter\thold\n"));
+    assert!(unresolved.contains("change\tledger-https\tpermit\treachable\tunknown\tindeterminate\n"));
+    assert!(unresolved.contains("change\tobserver-https\tpermit\treachable\tunknown\tindeterminate\n"));
+}
+
+#[test]
+fn known_violation_still_blocks_when_another_branch_is_unknown() {
+    let snapshot = parse_snapshot(&with_facts("route access shared 198.51.100.0/24 bypass
+link access bypass
+route access shared 198.51.100.0/24 unobserved
+")).unwrap();
+    let targets = parse_targets(LEDGER).unwrap();
+
+    let trace = evaluate(&snapshot, &targets[0]);
+    assert_eq!(trace.outcome, Outcome::Unknown);
+    assert!(trace.branches.iter().any(|branch| branch.outcome == Outcome::Blocked));
+
+    let report = explain(&snapshot, &targets);
+    assert!(report.contains("flow\tcurrent\tledger-https\tpermit\tunknown\tviolated\t"));
+    assert!(report.contains("decision\tcurrent\tblock\n"));
+}

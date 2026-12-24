@@ -1,0 +1,26 @@
+name: Rattle build and tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install pinned Rattle and Bazel
+        run: bash scripts/bootstrap-rattle.sh
+      - name: Build and check proofs
+        run: .toolchain/bin/bazel build --jobs=2 //:rattle-this
+      - name: Run Rattle tests
+        run: .toolchain/bin/bazel test --jobs=2 --test_output=errors //:rattle_this_test
+      - name: Exercise the CLI on synthetic snapshots
+        run: bash scripts/smoke.sh bazel-bin/rattle_this

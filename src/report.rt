@@ -1,0 +1,163 @@
+use std::fmt::Write;
+
+use super::engine::{self, Outcome, Trace};
+use super::model::{Action, Flow, Snapshot};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finding {
+    Satisfied,
+    Violated,
+    Unresolved,
+}
+
+impl Finding {
+    fn from_trace(trace: &Trace, expected: Action) -> Finding {
+        let witness = match expected {
+            Action::Permit => Outcome::Blocked,
+            Action::Deny => Outcome::Reachable,
+        };
+        if trace.branches.iter().any(|branch| branch.outcome == witness) {
+            Finding::Violated
+        } else if trace.outcome == Outcome::Unknown {
+            Finding::Unresolved
+        } else {
+            Finding::Satisfied
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Finding::Satisfied => "satisfied",
+            Finding::Violated => "violated",
+            Finding::Unresolved => "unresolved",
+        }
+    }
+
+    fn combine(self, other: Finding) -> Finding {
+        match (self, other) {
+            (Finding::Violated, _) | (_, Finding::Violated) => Finding::Violated,
+            (Finding::Unresolved, _) | (_, Finding::Unresolved) => Finding::Unresolved,
+            (Finding::Satisfied, Finding::Satisfied) => Finding::Satisfied,
+        }
+    }
+
+    fn decision(self) -> &'static str {
+        match self {
+            Finding::Satisfied => "clear",
+            Finding::Violated => "block",
+            Finding::Unresolved => "hold",
+        }
+    }
+}
+
+fn line_ref(line: Option<usize>) -> String {
+    match line {
+        Some(line) => line.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn append_trace(output: &mut String, role: &str, flow: &Flow, trace: &Trace, finding: Finding) {
+    let _ = writeln!(
+        output,
+        "flow\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        role,
+        flow.name,
+        flow.expected.as_str(),
+        trace.outcome.as_str(),
+        finding.as_str(),
+        line_ref(trace.source_line),
+        line_ref(trace.destination_line)
+    );
+    for (index, branch) in trace.branches.iter().enumerate() {
+        let branch_number = index + 1;
+        let _ = writeln!(
+            output,
+            "branch\t{}\t{}\t{}\t{}\t{}",
+            role,
+            flow.name,
+            branch_number,
+            branch.outcome.as_str(),
+            branch.reason
+        );
+        for (hop_index, hop) in branch.hops.iter().enumerate() {
+            let _ = writeln!(
+                output,
+                "hop\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                role,
+                flow.name,
+                branch_number,
+                hop_index + 1,
+                hop.node,
+                line_ref(hop.node_line),
+                line_ref(hop.policy_scope_line),
+                line_ref(hop.policy_line),
+                line_ref(hop.route_table_line),
+                line_ref(hop.route_line),
+                line_ref(hop.link_line)
+            );
+        }
+    }
+}
+
+fn append_target(output: &mut String, flow: &Flow) {
+    let _ = writeln!(output, "target\t{}\t{}", flow.name, flow.line);
+}
+
+fn assessment(before: Finding, after: Finding, before_outcome: Outcome, after_outcome: Outcome) -> &'static str {
+    match (before, after) {
+        (Finding::Unresolved, _) | (_, Finding::Unresolved) => "indeterminate",
+        (Finding::Satisfied, Finding::Violated) => "regression",
+        (Finding::Violated, Finding::Satisfied) => "improvement",
+        (Finding::Satisfied, Finding::Satisfied) => "unchanged-match",
+        (Finding::Violated, Finding::Violated) if before_outcome == after_outcome => "unchanged-mismatch",
+        (Finding::Violated, Finding::Violated) => "changed-mismatch",
+    }
+}
+
+pub fn explain(snapshot: &Snapshot, flows: &[Flow]) -> String {
+    let mut output = "rattle-report\t1\texplain\n".to_string();
+    let _ = writeln!(&mut output, "snapshot\tcurrent\t{}", snapshot.name);
+    let mut summary = Finding::Satisfied;
+    for flow in flows {
+        let trace = engine::evaluate(snapshot, flow);
+        let finding = Finding::from_trace(&trace, flow.expected);
+        append_target(&mut output, flow);
+        append_trace(&mut output, "current", flow, &trace, finding);
+        summary = summary.combine(finding);
+    }
+    let _ = writeln!(&mut output, "decision\tcurrent\t{}", summary.decision());
+    output
+}
+
+pub fn compare(before: &Snapshot, after: &Snapshot, flows: &[Flow]) -> String {
+    let mut output = "rattle-report\t1\tcompare\n".to_string();
+    let _ = writeln!(&mut output, "snapshot\tbefore\t{}", before.name);
+    let _ = writeln!(&mut output, "snapshot\tafter\t{}", after.name);
+    let mut before_summary = Finding::Satisfied;
+    let mut after_summary = Finding::Satisfied;
+    for flow in flows {
+        let previous = engine::evaluate(before, flow);
+        let candidate = engine::evaluate(after, flow);
+        let before_finding = Finding::from_trace(&previous, flow.expected);
+        let after_finding = Finding::from_trace(&candidate, flow.expected);
+        let change = assessment(before_finding, after_finding, previous.outcome, candidate.outcome);
+        append_target(&mut output, flow);
+        let _ = writeln!(
+            &mut output,
+            "change\t{}\t{}\t{}\t{}\t{}",
+            flow.name,
+            flow.expected.as_str(),
+            previous.outcome.as_str(),
+            candidate.outcome.as_str(),
+            change
+        );
+        append_trace(&mut output, "before", flow, &previous, before_finding);
+        append_trace(&mut output, "after", flow, &candidate, after_finding);
+        before_summary = before_summary.combine(before_finding);
+        after_summary = after_summary.combine(after_finding);
+    }
+    let _ = writeln!(&mut output, "decision\tbefore\t{}", before_summary.decision());
+    let _ = writeln!(&mut output, "decision\tafter\t{}", after_summary.decision());
+    output
+}

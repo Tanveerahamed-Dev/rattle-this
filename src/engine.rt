@@ -1,0 +1,299 @@
+use super::model::{Action, Endpoint, Flow, Route, Rule, Snapshot};
+
+// A wide ECMP fanout must not turn a single flow into an unbounded search.
+const MAX_PATH_STATES: usize = 256;
+const MAX_PATH_HOPS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Reachable,
+    Blocked,
+    Mixed,
+    Unknown,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::Blocked => "blocked",
+            Self::Mixed => "mixed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+pub struct Trace {
+    pub outcome: Outcome,
+    pub branches: Vec<Branch>,
+    pub source_line: Option<usize>,
+    pub destination_line: Option<usize>,
+}
+
+pub struct Branch {
+    pub outcome: Outcome,
+    pub hops: Vec<Hop>,
+    pub reason: &'static str,
+}
+
+#[derive(Clone)]
+pub struct Hop {
+    pub node: String,
+    pub node_line: Option<usize>,
+    pub policy_scope_line: Option<usize>,
+    pub policy_line: Option<usize>,
+    pub route_table_line: Option<usize>,
+    pub route_line: Option<usize>,
+    pub link_line: Option<usize>,
+}
+
+struct Pending<'a> {
+    node: &'a str,
+    hops: Vec<Hop>,
+    missing_link: bool,
+}
+
+pub fn evaluate(snapshot: &Snapshot, flow: &Flow) -> Trace {
+    let source = snapshot
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.name == flow.source);
+    let destination = snapshot
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.name == flow.destination);
+
+    let branches = match (source, destination) {
+        (None, _) => unresolved("source-endpoint-missing"),
+        (_, None) => unresolved("destination-endpoint-missing"),
+        (Some(source), Some(destination)) if source.vrf != destination.vrf => {
+            unresolved("endpoint-vrf-mismatch")
+        }
+        (Some(source), Some(destination)) => walk(snapshot, flow, source, destination),
+    };
+
+    Trace {
+        outcome: summarize(&branches),
+        branches,
+        source_line: source.map(|endpoint| endpoint.line),
+        destination_line: destination.map(|endpoint| endpoint.line),
+    }
+}
+
+fn unresolved(reason: &'static str) -> Vec<Branch> {
+    let mut branches = Vec::new();
+    branches.push(Branch {
+        outcome: Outcome::Unknown,
+        hops: Vec::new(),
+        reason,
+    });
+    branches
+}
+
+fn summarize(branches: &[Branch]) -> Outcome {
+    let mut reachable = false;
+    let mut blocked = false;
+    for branch in branches {
+        match branch.outcome {
+            Outcome::Reachable => reachable = true,
+            Outcome::Blocked => blocked = true,
+            Outcome::Mixed => {
+                reachable = true;
+                blocked = true;
+            }
+            Outcome::Unknown => return Outcome::Unknown,
+        }
+    }
+    match (reachable, blocked) {
+        (true, true) => Outcome::Mixed,
+        (true, false) => Outcome::Reachable,
+        (false, true) => Outcome::Blocked,
+        (false, false) => Outcome::Unknown,
+    }
+}
+
+fn walk(
+    snapshot: &Snapshot,
+    flow: &Flow,
+    source: &Endpoint,
+    destination: &Endpoint,
+) -> Vec<Branch> {
+    let vrf = source.vrf.as_str();
+    let mut pending = Vec::new();
+    pending.push(Pending {
+        node: source.node.as_str(),
+        hops: Vec::new(),
+        missing_link: false,
+    });
+    let mut scheduled = 1;
+    let mut limit_reported = false;
+    let mut branches = Vec::new();
+
+    while let Some(state) = pending.pop() {
+        let Pending {
+            node,
+            hops,
+            missing_link,
+        } = state;
+        if missing_link {
+            branches.push(Branch {
+                outcome: Outcome::Unknown,
+                hops,
+                reason: "link-evidence-missing",
+            });
+            continue;
+        }
+        let node_record = snapshot.nodes.iter().find(|item| item.name.as_str() == node);
+        let mut hop = Hop {
+            node: String::from(node),
+            node_line: node_record.map(|item| item.line),
+            policy_scope_line: None,
+            policy_line: None,
+            route_table_line: None,
+            route_line: None,
+            link_line: None,
+        };
+        if hops.iter().any(|previous| previous.node.as_str() == node) {
+            branches.push(finish(hops, hop, Outcome::Unknown, "routing-loop"));
+            continue;
+        }
+        if node_record.is_none() {
+            branches.push(finish(hops, hop, Outcome::Unknown, "node-missing"));
+            continue;
+        }
+        let decision = policy_decision(snapshot, node, vrf, flow, source.address, destination.address);
+        let (action, policy_scope_line, policy_line) = match decision {
+            Some(decision) => decision,
+            None => {
+                branches.push(finish(hops, hop, Outcome::Unknown, "policy-evidence-missing"));
+                continue;
+            }
+        };
+        hop.policy_scope_line = Some(policy_scope_line);
+        hop.policy_line = Some(policy_line);
+        if action == Action::Deny {
+            branches.push(finish(hops, hop, Outcome::Blocked, "policy-deny"));
+            continue;
+        }
+        if node == destination.node.as_str() {
+            branches.push(finish(hops, hop, Outcome::Reachable, "delivered"));
+            continue;
+        }
+        let table = snapshot
+            .route_tables
+            .iter()
+            .find(|table| table.node.as_str() == node && table.vrf.as_str() == vrf);
+        let table = match table {
+            Some(table) => table,
+            None => {
+                branches.push(finish(hops, hop, Outcome::Unknown, "route-table-missing"));
+                continue;
+            }
+        };
+        hop.route_table_line = Some(table.line);
+
+        let best_length = snapshot
+            .routes
+            .iter()
+            .filter(|route| route_matches(route, node, vrf, destination.address))
+            .map(|route| route.destination.length)
+            .max();
+        let best_length = match best_length {
+            Some(length) => length,
+            None => {
+                branches.push(finish(hops, hop, Outcome::Blocked, "route-not-found"));
+                continue;
+            }
+        };
+        if hops.len() == MAX_PATH_HOPS - 1 {
+            branches.push(finish(hops, hop, Outcome::Unknown, "hop-limit"));
+            continue;
+        }
+
+        let mut selected = Vec::new();
+        for route in &snapshot.routes {
+            if route.destination.length != best_length
+                || !route_matches(route, node, vrf, destination.address)
+            {
+                continue;
+            }
+            if scheduled == MAX_PATH_STATES {
+                if !limit_reported {
+                    branches.push(finish(
+                        hops.clone(),
+                        hop.clone(),
+                        Outcome::Unknown,
+                        "path-limit",
+                    ));
+                    limit_reported = true;
+                }
+                break;
+            }
+            selected.push(route);
+            scheduled += 1;
+        }
+
+        // Reverse the push order so the stack visits equal-cost routes in snapshot order.
+        while let Some(route) = selected.pop() {
+            let link = snapshot
+                .links
+                .iter()
+                .find(|link| link.from.as_str() == node && link.to == route.next);
+            let mut next_hop = hop.clone();
+            next_hop.route_line = Some(route.line);
+            next_hop.link_line = link.map(|link| link.line);
+            let mut next_hops = hops.clone();
+            next_hops.push(next_hop);
+            pending.push(Pending {
+                node: route.next.as_str(),
+                hops: next_hops,
+                missing_link: link.is_none(),
+            });
+        }
+    }
+    branches
+}
+
+fn finish(mut hops: Vec<Hop>, hop: Hop, outcome: Outcome, reason: &'static str) -> Branch {
+    hops.push(hop);
+    Branch { outcome, hops, reason }
+}
+
+fn route_matches(route: &Route, node: &str, vrf: &str, address: u32) -> bool {
+    route.node.as_str() == node && route.vrf.as_str() == vrf && route.destination.contains(address)
+}
+
+fn policy_decision(
+    snapshot: &Snapshot,
+    node: &str,
+    vrf: &str,
+    flow: &Flow,
+    source: u32,
+    destination: u32,
+) -> Option<(Action, usize, usize)> {
+    let policy = snapshot
+        .policies
+        .iter()
+        .find(|policy| policy.node.as_str() == node && policy.vrf.as_str() == vrf)?;
+    let rule = snapshot
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.node.as_str() == node
+                && rule.vrf.as_str() == vrf
+                && rule_matches(rule, flow, source, destination)
+        })
+        .min_by_key(|rule| rule.sequence);
+    let (action, action_line) = match rule {
+        Some(rule) => (rule.action, rule.line),
+        None => (policy.action, policy.line),
+    };
+    Some((action, policy.line, action_line))
+}
+
+fn rule_matches(rule: &Rule, flow: &Flow, source: u32, destination: u32) -> bool {
+    rule.source.contains(source)
+        && rule.destination.contains(destination)
+        && (rule.protocol.is_none() || rule.protocol == Some(flow.protocol))
+        && (rule.port.is_none() || rule.port == Some(flow.port))
+}

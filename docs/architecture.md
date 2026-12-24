@@ -1,0 +1,55 @@
+# Architecture
+
+Rattle This compares the modeled IPv4 forwarding outcomes for a fixed list of directional flows. It reads normalized snapshots of links, endpoint attachments, installed routes, and policy. A reviewer can prepare a candidate snapshot by modeling a proposed change, then inspect where and why the evaluated outcome differs from the baseline.
+
+```mermaid
+flowchart LR
+    Baseline[Baseline snapshot] --> Before[Evaluate baseline]
+    Candidate[Candidate snapshot] --> After[Evaluate candidate]
+    Flows[Approved flow list] --> Before
+    Flows --> After
+    Before --> Compare[Compare outcomes and evidence]
+    After --> Compare
+    Compare --> Review[Reviewer decision]
+```
+
+## Evaluation
+
+1. Validate snapshots and target records. Resolve each flow's source and destination endpoint attachments.
+2. Evaluate policy in the active VRF at every visited node, including the destination. At forwarding nodes, select the longest matching installed prefix and follow its directed adjacency. Evaluate equal-length next-hop choices as separate branches.
+3. Stop each branch when its path reaches the destination, encounters a modeled blocker, or needs additional evidence. Include source record line references in the explanation.
+4. Combine the outcomes of the branches. Compare the baseline and candidate decisions for each flow in target file order.
+
+| Outcome | Meaning |
+| --- | --- |
+| Reachable | Every evaluated branch reaches the destination under the modeled forwarding and policy rules. |
+| Blocked | Every evaluated branch is blocked under the model. |
+| Mixed | At least one branch is reachable and at least one is blocked. |
+| Unknown | At least one branch cannot establish delivery or a blocker. Causes include missing evidence, a routing loop, endpoints in different VRFs, or exhaustion of the search budget. |
+
+A complete routing table without a matching route produces Blocked. A missing routing table produces Unknown. The evaluator limits each flow to 32 traversed hops per branch and 256 scheduled path states in total. A verdict applies to its directional flow and snapshot. Review return traffic with a separate target. Service health and actual device state require their own evidence.
+
+## Change decision
+
+An expected `permit` requires delivery on every selected branch. An expected `deny` requires every selected branch to be blocked. A conclusive counterexample violates the expectation, even when another branch makes the aggregate outcome Unknown. If the evaluator finds no counterexample and some evidence is unresolved, the expectation is unresolved.
+
+| Decision | Evidence in the supplied targets |
+| --- | --- |
+| `clear` | Every expectation is satisfied. |
+| `block` | At least one expectation has a conclusive counterexample. |
+| `hold` | At least one expectation is unresolved and no violation is established. |
+
+The decision covers the supplied target list. Use the branch reasons and evidence lines to locate the forwarding or policy decision behind it.
+
+## Scope
+
+| Area | Initial model | Additional work |
+| --- | --- | --- |
+| Evidence | Versioned normalized records with source input lines | Live collection, device parsers, observation integrity, and capture coverage |
+| Endpoint and topology | Explicit endpoint attachment and directed adjacency | Endpoint identity across snapshots, discovery, and layer-2 forwarding |
+| Forwarding | Directional IPv4 paths, VRF context, longest-prefix match, and equal-length branches | Recursive next-hop resolution, VRF leaking, policy-based routing, IPv6, tunnels, and hardware-specific ECMP behavior |
+| Policy | Ordered permit/deny rules with explicit defaults | Stateful firewall behavior, NAT, and vendor-specific policy models |
+| Change review | Baseline and candidate outcomes against flow expectations and a scoped `clear`, `block`, or `hold` decision | Service probes, approval workflows, deployment, and post-change reconciliation |
+| Validation | Synthetic deterministic replay with expected outcomes | Device comparisons and application proofs with stated assumptions |
+
+The [record format](records.md) defines the input boundary and how a snapshot declares the evidence it covers.

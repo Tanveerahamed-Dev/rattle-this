@@ -1,0 +1,21 @@
+rattle-snapshot 1 campus-missing
+
+# Synthetic campus topology and endpoints.
+node access
+node distribution
+node service-edge
+endpoint student 192.0.2.10 access campus
+endpoint staff 192.0.2.20 access campus
+endpoint portal 198.51.100.20 service-edge campus
+
+link access distribution
+link distribution service-edge
+
+routes access campus
+route access campus 198.51.100.0/24 distribution
+# The distribution routing inventory is absent from this capture.
+routes service-edge campus
+
+policy access campus permit
+policy distribution campus permit
+policy service-edge campus permit

@@ -1,0 +1,400 @@
+use super::model::{
+    Action, Endpoint, Flow, Link, Node, Policy, Prefix, Protocol, Route, RouteTable, Rule, Snapshot,
+    MAX_INPUT_BYTES,
+};
+
+const MAX_RECORDS: usize = 4096;
+const MAX_FLOWS: usize = 128;
+
+pub fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
+    check_size(text)?;
+    let mut snapshot = Snapshot::default();
+    let mut has_header = false;
+    let mut records = 0;
+
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        let fields = fields(raw).map_err(|message| at(line, message))?;
+        if fields.is_empty() {
+            continue;
+        }
+        if !has_header {
+            if fields.len() != 3 || fields[0] != "rattle-snapshot" || fields[1] != "1" {
+                return Err(at(line, "expected rattle-snapshot 1 NAME"));
+            }
+            snapshot.name = identifier(fields[2]).map_err(|message| at(line, message))?;
+            has_header = true;
+            continue;
+        }
+
+        records += 1;
+        if records > MAX_RECORDS {
+            return Err(at(line, "snapshot exceeds 4096 records"));
+        }
+        add_snapshot_record(&mut snapshot, &fields, line).map_err(|message| at(line, message))?;
+    }
+
+    if !has_header {
+        return Err(at(1, "expected rattle-snapshot 1 NAME"));
+    }
+    validate_snapshot_nodes(&snapshot)?;
+    Ok(snapshot)
+}
+
+pub fn parse_targets(text: &str) -> Result<Vec<Flow>, String> {
+    check_size(text)?;
+    let mut flows = Vec::new();
+    let mut has_header = false;
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        let fields = fields(raw).map_err(|message| at(line, message))?;
+        if fields.is_empty() {
+            continue;
+        }
+        if !has_header {
+            if fields.len() != 2 || fields[0] != "rattle-targets" || fields[1] != "1" {
+                return Err(at(line, "expected rattle-targets 1"));
+            }
+            has_header = true;
+            continue;
+        }
+
+        if flows.len() >= MAX_FLOWS {
+            return Err(at(line, "target set exceeds 128 flows"));
+        }
+        let flow = read_flow(&fields, line).map_err(|message| at(line, message))?;
+        if flows.iter().any(|existing: &Flow| existing.name == flow.name) {
+            return Err(at(line, "duplicate flow identifier"));
+        }
+        flows.push(flow);
+    }
+    if !has_header {
+        return Err(at(1, "expected rattle-targets 1"));
+    }
+    if flows.is_empty() {
+        return Err(String::from("target set must contain at least one flow"));
+    }
+    Ok(flows)
+}
+
+fn check_size(text: &str) -> Result<(), String> {
+    if text.len() > MAX_INPUT_BYTES {
+        return Err(String::from("input exceeds 1 MiB"));
+    }
+    Ok(())
+}
+
+fn fields(raw: &str) -> Result<Vec<&str>, &'static str> {
+    if !raw.is_ascii() {
+        return Err("input must be ASCII");
+    }
+    let mut words = raw.split_ascii_whitespace();
+    let mut fields = Vec::new();
+    if let Some(first) = words.next() {
+        if first.starts_with('#') {
+            return Ok(fields);
+        }
+        fields.push(first);
+    }
+    for word in words {
+        if fields.len() >= 9 {
+            return Err("too many fields");
+        }
+        fields.push(word);
+    }
+    Ok(fields)
+}
+
+fn at(line: usize, message: &str) -> String {
+    format!("line {}: {}", line, message)
+}
+
+fn add_snapshot_record(
+    snapshot: &mut Snapshot,
+    fields: &[&str],
+    line: usize,
+) -> Result<(), &'static str> {
+    match fields[0] {
+        "node" => {
+            expect_fields(fields, 2)?;
+            let name = identifier(fields[1])?;
+            if snapshot.nodes.iter().any(|node| node.name == name) {
+                return Err("duplicate node identifier");
+            }
+            snapshot.nodes.push(Node { name, line });
+        }
+        "endpoint" => {
+            expect_fields(fields, 5)?;
+            let name = identifier(fields[1])?;
+            let address = ipv4(fields[2])?;
+            let node = identifier(fields[3])?;
+            let vrf = identifier(fields[4])?;
+            if snapshot.endpoints.iter().any(|endpoint| endpoint.name == name) {
+                return Err("duplicate endpoint identifier");
+            }
+            if snapshot
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.address == address && endpoint.vrf == vrf)
+            {
+                return Err("duplicate endpoint address in VRF");
+            }
+            snapshot.endpoints.push(Endpoint {
+                name,
+                address,
+                node,
+                vrf,
+                line,
+            });
+        }
+        "routes" => {
+            expect_fields(fields, 3)?;
+            let node = identifier(fields[1])?;
+            let vrf = identifier(fields[2])?;
+            if snapshot
+                .route_tables
+                .iter()
+                .any(|table| table.node == node && table.vrf == vrf)
+            {
+                return Err("duplicate route table");
+            }
+            snapshot.route_tables.push(RouteTable { node, vrf, line });
+        }
+        "route" => {
+            expect_fields(fields, 5)?;
+            let node = identifier(fields[1])?;
+            let vrf = identifier(fields[2])?;
+            let destination = prefix(fields[3])?;
+            let next = identifier(fields[4])?;
+            if snapshot.routes.iter().any(|route| {
+                route.node == node
+                    && route.vrf == vrf
+                    && route.destination == destination
+                    && route.next == next
+            }) {
+                return Err("duplicate route member");
+            }
+            snapshot.routes.push(Route {
+                node,
+                vrf,
+                destination,
+                next,
+                line,
+            });
+        }
+        "link" => {
+            expect_fields(fields, 3)?;
+            let from = identifier(fields[1])?;
+            let to = identifier(fields[2])?;
+            if snapshot.links.iter().any(|link| link.from == from && link.to == to) {
+                return Err("duplicate directed link");
+            }
+            snapshot.links.push(Link { from, to, line });
+        }
+        "policy" => {
+            expect_fields(fields, 4)?;
+            let node = identifier(fields[1])?;
+            let vrf = identifier(fields[2])?;
+            let action = action(fields[3])?;
+            if snapshot
+                .policies
+                .iter()
+                .any(|policy| policy.node == node && policy.vrf == vrf)
+            {
+                return Err("duplicate policy default");
+            }
+            snapshot.policies.push(Policy {
+                node,
+                vrf,
+                action,
+                line,
+            });
+        }
+        "rule" => {
+            expect_fields(fields, 9)?;
+            let rule = read_rule(fields, line)?;
+            if snapshot.rules.iter().any(|existing| {
+                existing.node == rule.node
+                    && existing.vrf == rule.vrf
+                    && existing.sequence == rule.sequence
+            }) {
+                return Err("duplicate policy rule sequence");
+            }
+            snapshot.rules.push(rule);
+        }
+        _ => return Err("unknown snapshot record"),
+    }
+    Ok(())
+}
+
+fn read_rule(fields: &[&str], line: usize) -> Result<Rule, &'static str> {
+    let protocol = if fields[7] == "any" {
+        None
+    } else {
+        Some(protocol(fields[7])?)
+    };
+    let port = if fields[8] == "any" {
+        None
+    } else {
+        Some(transport_port(fields[8])?)
+    };
+    if protocol == Some(Protocol::Icmp) && port.is_some() {
+        return Err("ICMP policy rules require port any");
+    }
+    Ok(Rule {
+        node: identifier(fields[1])?,
+        vrf: identifier(fields[2])?,
+        sequence: decimal(fields[3], u32::MAX).ok_or("invalid policy rule sequence")?,
+        action: action(fields[4])?,
+        source: prefix(fields[5])?,
+        destination: prefix(fields[6])?,
+        protocol,
+        port,
+        line,
+    })
+}
+
+fn read_flow(fields: &[&str], line: usize) -> Result<Flow, &'static str> {
+    if fields[0] != "flow" {
+        return Err("unknown target record");
+    }
+    expect_fields(fields, 7)?;
+    let protocol = protocol(fields[4])?;
+    let port = if protocol == Protocol::Icmp {
+        if fields[5] != "0" {
+            return Err("ICMP flows require port 0");
+        }
+        0
+    } else {
+        transport_port(fields[5])?
+    };
+    Ok(Flow {
+        name: identifier(fields[1])?,
+        source: identifier(fields[2])?,
+        destination: identifier(fields[3])?,
+        protocol,
+        port,
+        expected: action(fields[6])?,
+        line,
+    })
+}
+
+fn validate_snapshot_nodes(snapshot: &Snapshot) -> Result<(), String> {
+    for endpoint in &snapshot.endpoints {
+        check_node(snapshot, &endpoint.node, endpoint.line)?;
+    }
+    for table in &snapshot.route_tables {
+        check_node(snapshot, &table.node, table.line)?;
+    }
+    for route in &snapshot.routes {
+        check_node(snapshot, &route.node, route.line)?;
+    }
+    for link in &snapshot.links {
+        check_node(snapshot, &link.from, link.line)?;
+        check_node(snapshot, &link.to, link.line)?;
+    }
+    for policy in &snapshot.policies {
+        check_node(snapshot, &policy.node, policy.line)?;
+    }
+    for rule in &snapshot.rules {
+        check_node(snapshot, &rule.node, rule.line)?;
+    }
+    Ok(())
+}
+
+fn check_node(snapshot: &Snapshot, name: &str, line: usize) -> Result<(), String> {
+    if snapshot.nodes.iter().any(|node| node.name == name) {
+        return Ok(());
+    }
+    Err(at(line, &format!("undefined node {}", name)))
+}
+
+fn expect_fields(fields: &[&str], count: usize) -> Result<(), &'static str> {
+    if fields.len() != count {
+        return Err("incorrect field count");
+    }
+    Ok(())
+}
+
+fn identifier(value: &str) -> Result<String, &'static str> {
+    if value.is_empty() || value.len() > 64 {
+        return Err("identifier must contain 1 to 64 characters");
+    }
+    for &byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' => {}
+            _ => return Err("invalid identifier character"),
+        }
+    }
+    Ok(String::from(value))
+}
+
+fn decimal(text: &str, max: u32) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut number = 0u32;
+    for &byte in text.as_bytes() {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        let digit = (byte - b'0') as u32;
+        if number > max / 10 || (number == max / 10 && digit > max % 10) {
+            return None;
+        }
+        number = number * 10 + digit;
+    }
+    Some(number)
+}
+
+fn ipv4(text: &str) -> Result<u32, &'static str> {
+    let mut address = 0u32;
+    let mut count = 0;
+    for part in text.split('.') {
+        if count == 4 || (part.len() > 1 && part.starts_with('0')) {
+            return Err("invalid IPv4 address");
+        }
+        let octet = decimal(part, 255).ok_or("invalid IPv4 address")?;
+        address = (address << 8) | octet;
+        count += 1;
+    }
+    if count != 4 {
+        return Err("invalid IPv4 address");
+    }
+    Ok(address)
+}
+
+fn prefix(text: &str) -> Result<Prefix, &'static str> {
+    let mut parts = text.split('/');
+    let address = ipv4(parts.next().ok_or("invalid CIDR")?)?;
+    let length = decimal(parts.next().ok_or("invalid CIDR")?, 32).ok_or("invalid CIDR")?;
+    if parts.next().is_some() {
+        return Err("invalid CIDR");
+    }
+    Prefix::new(address, length as u8).ok_or("CIDR must use its network address")
+}
+
+fn action(text: &str) -> Result<Action, &'static str> {
+    match text {
+        "permit" => Ok(Action::Permit),
+        "deny" => Ok(Action::Deny),
+        _ => Err("expected permit or deny"),
+    }
+}
+
+fn protocol(text: &str) -> Result<Protocol, &'static str> {
+    match text {
+        "tcp" => Ok(Protocol::Tcp),
+        "udp" => Ok(Protocol::Udp),
+        "icmp" => Ok(Protocol::Icmp),
+        _ => Err("expected tcp, udp, or icmp"),
+    }
+}
+
+fn transport_port(text: &str) -> Result<u16, &'static str> {
+    let port = decimal(text, 65535).ok_or("transport port must be 1 to 65535")?;
+    if port == 0 {
+        return Err("transport port must be 1 to 65535");
+    }
+    Ok(port as u16)
+}

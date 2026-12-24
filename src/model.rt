@@ -1,0 +1,137 @@
+pub const MAX_INPUT_BYTES: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Permit,
+    Deny,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Permit => "permit",
+            Action::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prefix {
+    pub network: u32,
+    pub length: u8,
+}
+
+impl Prefix {
+    pub fn new(network: u32, length: u8) -> Option<Prefix> {
+        if length > 32 {
+            return None;
+        }
+        let prefix = Prefix { network, length };
+        if network & prefix.mask() == network {
+            Some(prefix)
+        } else {
+            None
+        }
+    }
+
+    fn mask(self) -> u32 {
+        if self.length == 0 {
+            0
+        } else {
+            u32::MAX << (32u8 - self.length)
+        }
+    }
+
+    pub fn contains(self, address: u32) -> bool {
+        address & self.mask() == self.network
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub name: String,
+    pub nodes: Vec<Node>,
+    pub endpoints: Vec<Endpoint>,
+    pub route_tables: Vec<RouteTable>,
+    pub routes: Vec<Route>,
+    pub links: Vec<Link>,
+    pub policies: Vec<Policy>,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub name: String,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct Endpoint {
+    pub name: String,
+    pub address: u32,
+    pub node: String,
+    pub vrf: String,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct RouteTable {
+    pub node: String,
+    pub vrf: String,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct Route {
+    pub node: String,
+    pub vrf: String,
+    pub destination: Prefix,
+    pub next: String,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct Link {
+    pub from: String,
+    pub to: String,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct Policy {
+    pub node: String,
+    pub vrf: String,
+    pub action: Action,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct Rule {
+    pub node: String,
+    pub vrf: String,
+    pub sequence: u32,
+    pub action: Action,
+    pub source: Prefix,
+    pub destination: Prefix,
+    pub protocol: Option<Protocol>,
+    pub port: Option<u16>,
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct Flow {
+    pub name: String,
+    pub source: String,
+    pub destination: String,
+    pub protocol: Protocol,
+    pub port: u16,
+    pub expected: Action,
+    pub line: usize,
+}
