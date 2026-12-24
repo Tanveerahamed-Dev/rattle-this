@@ -1,0 +1,262 @@
+use std::fmt::Write;
+
+use super::digest;
+use super::ingest::decimal;
+use super::ios_capture::{
+    CaptureLine, Framing, Layout, at, canonical_prefix, check_capture, check_record, classify_line,
+    withhold,
+};
+
+pub const PROFILE: &str = "ios-xe-ipv4-esp-fp-detail";
+const COMMAND: &str = "show platform software ip fp active cef detail";
+const UNSUPPORTED: &str = "invalid-or-unsupported-entry";
+
+enum Phase {
+    Start,
+    Echoed,
+    Table,
+    End,
+}
+
+struct Flags<'a> {
+    line: usize,
+    text: &'a str,
+}
+
+struct Handle<'a> {
+    line: usize,
+    aom_id: &'a str,
+    value: &'a str,
+}
+
+struct Observation<'a> {
+    line: usize,
+    prefix: &'a str,
+    object: &'a str,
+    id: &'a str,
+    urpf: &'a str,
+    flags: Option<Flags<'a>>,
+}
+
+pub fn inspect(text: &str) -> Result<String, String> {
+    check_capture(text)?;
+    let mut phase = Phase::Start;
+    let mut pending = None;
+    let mut report = format!(
+        "rattle-fp\t1\t{}\ncapture\t{}\t{}\nview\tesp-forwarding-manager\nvrf\tunknown\n",
+        PROFILE,
+        text.len(),
+        digest::sha256(text.as_bytes()),
+    );
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        check_record(line, raw)?;
+        let record = classify_line(raw, Layout::Fp).map_err(|reason| at(line, reason))?;
+        if matches!(phase, Phase::End) && !matches!(record, CaptureLine::Blank) {
+            return Err(at(line, "unexpected content after terminal prompt"));
+        }
+        match record {
+            CaptureLine::Framing(Framing::Command(COMMAND)) if matches!(phase, Phase::Start) => {
+                phase = Phase::Echoed;
+            }
+            CaptureLine::Framing(Framing::Command("")) if matches!(phase, Phase::Table) => {
+                flush_pending(&mut report, &mut pending);
+                phase = Phase::End;
+            }
+            CaptureLine::Framing(Framing::Command(_)) => {
+                return Err(at(
+                    line,
+                    "expected a single unfiltered ESP detail command echo",
+                ));
+            }
+            CaptureLine::Framing(Framing::Scope) => {
+                return Err(at(
+                    line,
+                    "capture is outside the IPv4 ESP forwarding-manager profile",
+                ));
+            }
+            CaptureLine::Framing(Framing::DeviceError) => {
+                return Err(at(line, "device reported a command error"));
+            }
+            CaptureLine::Framing(Framing::FpHeader(true)) if matches!(phase, Phase::Echoed) => {
+                phase = Phase::Table;
+            }
+            CaptureLine::Framing(_) => {
+                return Err(at(
+                    line,
+                    "expected one Forwarding Table heading after the ESP detail echo",
+                ));
+            }
+            CaptureLine::Blank => flush_pending(&mut report, &mut pending),
+            CaptureLine::Pager if matches!(phase, Phase::Table) => {
+                flush_pending(&mut report, &mut pending);
+                withhold(&mut report, line, "pagination");
+            }
+            CaptureLine::Damaged if matches!(phase, Phase::Table) => {
+                flush_pending(&mut report, &mut pending);
+                withhold(&mut report, line, "invalid-physical-line");
+            }
+            CaptureLine::Body { text, .. } if matches!(phase, Phase::Table) => {
+                read_body(&mut report, &mut pending, line, raw, text);
+            }
+            _ => {
+                return Err(at(
+                    line,
+                    "expected ESP detail echo followed by Forwarding Table",
+                ));
+            }
+        }
+    }
+    if !matches!(phase, Phase::Table | Phase::End) {
+        return Err(String::from(
+            "capture requires the ESP detail echo and Forwarding Table heading",
+        ));
+    }
+    flush_pending(&mut report, &mut pending);
+    report.push_str("coverage\tpartial\n");
+    Ok(report)
+}
+
+fn read_body<'a>(
+    report: &mut String,
+    pending: &mut Option<Observation<'a>>,
+    line: usize,
+    raw: &'a str,
+    text: &'a str,
+) {
+    if let Some(prefix) = pending {
+        if prefix.flags.is_none() {
+            if let Some(flags) = parse_flags(line, raw) {
+                prefix.flags = Some(flags);
+                return;
+            }
+        } else if let Some(handle) = parse_handle(line, text) {
+            write_entry(report, prefix, Some(handle));
+            *pending = None;
+            return;
+        }
+    }
+    flush_pending(report, pending);
+    if let Some(prefix) = parse_prefix(line, text) {
+        *pending = Some(prefix);
+    } else {
+        withhold(report, line, UNSUPPORTED);
+    }
+}
+
+fn parse_prefix(line: usize, text: &str) -> Option<Observation<'_>> {
+    let fields: Vec<&str> = text.split_ascii_whitespace().collect();
+    let [prefix, "->", object, id, "urpf:", urpf] = fields.as_slice() else {
+        return None;
+    };
+    if !canonical_prefix(prefix)
+        || !matches!(
+            *object,
+            "OBJ_ADJ_NOROUTE"
+                | "OBJ_ADJ_DROP"
+                | "OBJ_ADJ_RECEIVE"
+                | "OBJ_ADJ_GLEAN"
+                | "OBJ_ADJACENCY"
+                | "OBJ_LOADBALANCE"
+        )
+    {
+        return None;
+    }
+    let id = id.strip_prefix('(')?.strip_suffix("),")?;
+    match id.strip_prefix("0x") {
+        Some(hex) => unsigned(hex, 16)?,
+        None => unsigned(id, 10)?,
+    };
+    decimal(urpf, u32::MAX)?;
+    Some(Observation {
+        line,
+        prefix,
+        object,
+        id,
+        urpf,
+        flags: None,
+    })
+}
+
+fn parse_flags(line: usize, raw: &str) -> Option<Flags<'_>> {
+    let value = raw.trim_ascii_start().strip_prefix("Prefix Flags: ")?;
+    if value.trim_ascii().is_empty() || value.contains('\t') {
+        return None;
+    }
+    Some(Flags { line, text: value })
+}
+
+fn parse_handle(line: usize, text: &str) -> Option<Handle<'_>> {
+    let fields: Vec<&str> = text.split_ascii_whitespace().collect();
+    let ["aom", "id:", aom_id, "HW", "handle:", value, "(created)"] = fields.as_slice() else {
+        return None;
+    };
+    let aom_id = aom_id.strip_suffix(',')?;
+    decimal(aom_id, u32::MAX)?;
+    let hex = value.strip_prefix("0x")?;
+    if hex.len() > 16 || unsigned(hex, 16)? == 0 {
+        return None;
+    }
+    Some(Handle {
+        line,
+        aom_id,
+        value,
+    })
+}
+
+fn unsigned(text: &str, radix: u64) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut result = 0u64;
+    for &byte in text.as_bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u64,
+            b'a'..=b'f' => (byte - b'a') as u64 + 10,
+            b'A'..=b'F' => (byte - b'A') as u64 + 10,
+            _ => return None,
+        };
+        if digit >= radix || result > (u64::MAX - digit) / radix {
+            return None;
+        }
+        result = result * radix + digit;
+    }
+    Some(result)
+}
+
+fn flush_pending(report: &mut String, pending: &mut Option<Observation<'_>>) {
+    if let Some(prefix) = pending.take() {
+        write_entry(report, &prefix, None);
+    }
+}
+
+fn write_entry(report: &mut String, prefix: &Observation<'_>, handle: Option<Handle<'_>>) {
+    let (flags_line, flags) = match &prefix.flags {
+        Some(flags) => (flags.line.to_string(), flags.text),
+        None => (String::from("-"), "-"),
+    };
+    let (handle_line, aom_id, value, state) = match handle {
+        Some(handle) => (
+            handle.line.to_string(),
+            handle.aom_id,
+            handle.value,
+            "created",
+        ),
+        None => (String::from("-"), "-", "-", "unknown"),
+    };
+    let _ = writeln!(
+        report,
+        "entry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        prefix.line,
+        prefix.prefix,
+        prefix.object,
+        prefix.id,
+        prefix.urpf,
+        flags_line,
+        flags,
+        handle_line,
+        aom_id,
+        value,
+        state,
+    );
+}

@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 mod cef;
 mod digest;
 mod engine;
+mod fp;
 mod ingest;
 mod ios_capture;
 mod model;
@@ -25,8 +26,10 @@ mod rib_tests;
 mod rib_receipt_tests;
 #[cfg(test)]
 mod cef_tests;
+#[cfg(test)]
+mod fp_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE";
+const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE";
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -83,6 +86,12 @@ fn run(args: &[String]) -> Result<String, String> {
                 return Err(String::from("expected CEF profile ios-xe-ipv4-default-cef"));
             }
             cef::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
+        }
+        [command, profile, path] if command == "inspect-fp" => {
+            if profile != fp::PROFILE {
+                return Err(String::from("expected FP profile ios-xe-ipv4-esp-fp-detail"));
+            }
+            fp::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
         }
         [command, profile, metadata, capture] if command == "seal-rib" => {
             validate_rib_profile(profile)?;

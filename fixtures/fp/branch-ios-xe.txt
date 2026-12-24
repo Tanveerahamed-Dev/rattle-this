@@ -1,0 +1,15 @@
+branch-esp#show platform software ip fp active cef detail
+Forwarding Table
+
+203.0.113.0/24 -> OBJ_ADJACENCY (0x20), urpf: 18
+Prefix Flags: Internal adjacency
+aom id: 148, HW handle: 0x123a (created)
+203.0.113.0/24 -> OBJ_ADJ_DROP (0), urpf: 19
+Prefix Flags: Changed observation
+--More--
+aom id: 149, HW handle: 0x16cc (created)
+198.51.100.0/24 -> OBJ_LOADBALANCE (35), urpf: 20
+Prefix Flags: Multipath
+aom id: 150, HW handle: 0x0 (created)
+192.0.2.9/32 -> OBJ_ADJ_RECEIVE (3), urpf: 21
+branch-esp#
