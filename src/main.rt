@@ -11,6 +11,7 @@ mod fp;
 mod ingest;
 mod ios_capture;
 mod model;
+mod qfp;
 mod report;
 mod revision;
 mod rib;
@@ -28,8 +29,10 @@ mod rib_receipt_tests;
 mod cef_tests;
 #[cfg(test)]
 mod fp_tests;
+#[cfg(test)]
+mod qfp_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE";
+const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE\n  rattle-this inspect-qfp ios-xe-ipv4-qfp-prefix-exact CAPTURE";
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -92,6 +95,12 @@ fn run(args: &[String]) -> Result<String, String> {
                 return Err(String::from("expected FP profile ios-xe-ipv4-esp-fp-detail"));
             }
             fp::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
+        }
+        [command, profile, path] if command == "inspect-qfp" => {
+            if profile != qfp::PROFILE {
+                return Err(String::from("expected QFP profile ios-xe-ipv4-qfp-prefix-exact"));
+            }
+            qfp::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
         }
         [command, profile, metadata, capture] if command == "seal-rib" => {
             validate_rib_profile(profile)?;

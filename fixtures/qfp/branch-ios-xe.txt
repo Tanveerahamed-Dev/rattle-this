@@ -1,0 +1,18 @@
+lab-qfp# show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact
+
+Gtrie Node Type: Leaf Node
+HW Content: : ABCD0123 00112233 deadBEEF 014200aa
+QPPB QoS Group valid: 0
+TBLF refcount: 2
+Prefix Length: 24
+Prefix: C6 33 64
+
+=== uRPF path list ===
+Loose Flag: 0
+Number of interfaces: 1
+
+=== OCE ===
+OCE Type: 7
+Next Hop Address: 192.0.2.40
+Oce Chain: 0x1122
+lab-qfp#

@@ -1,0 +1,257 @@
+use super::digest;
+use super::ingest::prefix;
+use super::ios_capture::{at, check_capture, check_record, physical_byte};
+use super::model::Prefix;
+
+pub const PROFILE: &str = "ios-xe-ipv4-qfp-prefix-exact";
+const COMMAND: &str = "show platform hardware qfp active feature cef-mpls prefix ip ";
+
+const LEAF_METADATA: &[&str] = &[
+    "QPPB QoS Precedence valid",
+    "QoS Precedence",
+    "QPPB QoS Group valid",
+    "QoS Group",
+    "BGPPA Traffic Index valid",
+    "BGPPA Traffic Index",
+    "TBLF refcount",
+    "TBLF application lf handle",
+];
+const URPF_METADATA: &[&str] = &[
+    "Loose Flag",
+    "Path list pointer",
+    "Number of interfaces",
+    "Interfaces",
+    "Interface Name(s)",
+];
+const OCE_METADATA: &[&str] = &[
+    "OCE Type",
+    "Adj Type",
+    "Encap Len",
+    "L3 MTU",
+    "Adj Flags",
+    "Fixup Flags",
+    "Output UIDB",
+    "Interface Name",
+    "Encap",
+    "Next Hop Address",
+    "Oce Chain",
+];
+
+struct Record<'a> {
+    line: usize,
+    raw: &'a str,
+}
+
+impl<'a> Record<'a> {
+    fn text(&self) -> &'a str {
+        self.raw.trim_ascii()
+    }
+}
+
+struct Query<'a> {
+    hostname: &'a str,
+    cidr: &'a str,
+    prefix: Prefix,
+}
+
+enum Tail {
+    Leaf,
+    Urpf,
+    Oce,
+    End,
+}
+
+pub fn inspect(text: &str) -> Result<String, String> {
+    let mut records = physical_records(text)?.into_iter();
+    let echo = records
+        .next()
+        .ok_or_else(|| String::from("QFP capture requires the exact prefix query echo"))?;
+    let query =
+        query(echo.raw).ok_or_else(|| at(echo.line, "invalid exact IPv4 QFP prefix query echo"))?;
+
+    let node = records
+        .next()
+        .ok_or_else(|| String::from("missing Gtrie Leaf Node record"))?;
+    let node_fields: Vec<&str> = node.text().split_ascii_whitespace().collect();
+    if !matches!(
+        node_fields.as_slice(),
+        ["Gtrie", "Node", "Type:", "Leaf", "Node"]
+    ) {
+        return Err(at(node.line, "expected Gtrie Leaf Node record"));
+    }
+    let hw = records
+        .next()
+        .ok_or_else(|| String::from("missing QFP HW Content record"))?;
+    let words =
+        hw_words(hw.text()).ok_or_else(|| at(hw.line, "expected four QFP HW Content words"))?;
+    let length = loop {
+        let next = records
+            .next()
+            .ok_or_else(|| String::from("missing QFP Prefix Length record"))?;
+        if let Some(value) = prefix_length(next.text()) {
+            if value != query.prefix.length {
+                return Err(at(
+                    next.line,
+                    "QFP prefix length differs from the exact query",
+                ));
+            }
+            break next;
+        }
+        if !known_metadata(next.text(), LEAF_METADATA) {
+            return Err(at(next.line, "expected QFP leaf metadata or Prefix Length"));
+        }
+    };
+    let key = records
+        .next()
+        .ok_or_else(|| String::from("missing QFP Prefix record"))?;
+    let network = prefix_network(key.text(), query.prefix.length)
+        .ok_or_else(|| at(key.line, "invalid QFP prefix octets"))?;
+    if network != query.prefix.network {
+        return Err(at(key.line, "QFP prefix differs from the exact query"));
+    }
+
+    let mut tail = Tail::Leaf;
+    for record in records {
+        let next = record.text();
+        if matches!(tail, Tail::End) {
+            return Err(at(record.line, "unexpected content after terminal prompt"));
+        }
+        if next.strip_suffix('#') == Some(query.hostname) {
+            tail = Tail::End;
+            continue;
+        }
+        match (next, &tail) {
+            ("=== uRPF path list ===", Tail::Leaf) => tail = Tail::Urpf,
+            ("=== OCE ===", Tail::Leaf | Tail::Urpf) => tail = Tail::Oce,
+            (_, Tail::Urpf) if known_metadata(next, URPF_METADATA) => {}
+            (_, Tail::Oce) if known_metadata(next, OCE_METADATA) => {}
+            _ => return Err(at(record.line, "unexpected QFP record after the prefix")),
+        }
+    }
+
+    Ok(format!(
+        "rattle-qfp\t1\t{}\ncapture\t{}\t{}\nview\tqfp-active\nquery-scope\tipv4\tglobal\nprompt\t{}\nquery\t{}\t{}\nleaf\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ndevice\tunknown\ninstance\tunknown\nacquired\tunknown\nadjacency\tunknown\ncoverage\tpartial\n",
+        PROFILE,
+        text.len(),
+        digest::sha256(text.as_bytes()),
+        query.hostname,
+        echo.line,
+        query.cidr,
+        node.line,
+        hw.line,
+        length.line,
+        key.line,
+        query.cidr,
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+    ))
+}
+
+fn physical_records(text: &str) -> Result<Vec<Record<'_>>, String> {
+    check_capture(text)?;
+    let mut records = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        check_record(line, raw)?;
+        if !raw.as_bytes().iter().all(|byte| physical_byte(*byte)) {
+            return Err(at(line, "invalid physical QFP capture line"));
+        }
+        if raw.contains("--More--") {
+            return Err(at(
+                line,
+                "paged QFP capture is outside the exact prefix profile",
+            ));
+        }
+        if !raw.trim_ascii().is_empty() {
+            records.push(Record { line, raw });
+        }
+    }
+    Ok(records)
+}
+
+fn query(raw: &str) -> Option<Query<'_>> {
+    let (hostname, echo) = raw.split_once('#')?;
+    if hostname.is_empty()
+        || !hostname.as_bytes().iter().all(
+            |byte| matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'),
+        )
+    {
+        return None;
+    }
+    let echo = echo.strip_prefix(' ').unwrap_or(echo);
+    let cidr = echo.strip_prefix(COMMAND)?.strip_suffix(" exact")?;
+    let (_, length) = cidr.split_once('/')?;
+    if !matches!(length, "24" | "32") {
+        return None;
+    }
+    Some(Query {
+        hostname,
+        cidr,
+        prefix: prefix(cidr).ok()?,
+    })
+}
+
+fn hw_words(text: &str) -> Option<[&str; 4]> {
+    let fields: Vec<&str> = text.split_ascii_whitespace().collect();
+    let ["HW", "Content:", ":", first, second, third, fourth] = fields.as_slice() else {
+        return None;
+    };
+    let words = [*first, *second, *third, *fourth];
+    if words.iter().all(|word| {
+        word.len() == 8
+            && word
+                .as_bytes()
+                .iter()
+                .all(|byte| hex_digit(*byte).is_some())
+    }) {
+        return Some(words);
+    }
+    None
+}
+
+fn prefix_length(text: &str) -> Option<u8> {
+    let fields: Vec<&str> = text.split_ascii_whitespace().collect();
+    match fields.as_slice() {
+        ["Prefix", "Length:", "24"] => Some(24),
+        ["Prefix", "Length:", "32"] => Some(32),
+        _ => None,
+    }
+}
+
+fn prefix_network(text: &str, length: u8) -> Option<u32> {
+    let mut words = text.split_ascii_whitespace();
+    if words.next() != Some("Prefix:") {
+        return None;
+    }
+    let mut value = 0u32;
+    for _ in 0..length / 8 {
+        let [high, low] = words.next()?.as_bytes() else {
+            return None;
+        };
+        value = (value << 8) | (hex_digit(*high)? << 4) | hex_digit(*low)?;
+    }
+    if words.next().is_some() {
+        return None;
+    }
+    Some(if length == 24 { value << 8 } else { value })
+}
+
+fn known_metadata(text: &str, allowed: &[&str]) -> bool {
+    match text.split_once(':') {
+        Some((label, value)) => {
+            allowed.contains(&label.trim_ascii_end()) && !value.trim_ascii().is_empty()
+        }
+        None => false,
+    }
+}
+
+fn hex_digit(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u32),
+        b'a'..=b'f' => Some((byte - b'a') as u32 + 10),
+        b'A'..=b'F' => Some((byte - b'A') as u32 + 10),
+        _ => None,
+    }
+}
