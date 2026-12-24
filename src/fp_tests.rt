@@ -47,13 +47,44 @@ fn esp_malformed_and_unsupported_rows_leave_evidence_visible() {
 #[test]
 fn malformed_prefix_arrows_do_not_become_prompts() {
     let report = fp::inspect(&format!(
-        "{}192.0.2.x/24->malformed\n192.0.2.0->no-length\n",
+        "{}192.0.2.x/24->malformed\n192.0.2.0/24->malformed\n",
         HEADER,
     ))
     .unwrap();
     assert!(report.contains(
         "withheld\t3\tinvalid-or-unsupported-entry\nwithheld\t4\tinvalid-or-unsupported-entry\n"
     ));
+}
+
+#[test]
+fn fp_dotted_prompts_preserve_command_and_terminal_boundaries() {
+    let other_command = "Router#show platform software ip fp active cef detail\nForwarding Table\n192.0.2.1->show ip cef\n";
+    assert!(fp::inspect(other_command).is_err());
+    for suffix in [
+        "192.0.2.1/32->show ip cef\n",
+        "192.0.2.1/32->do show ip cef\n",
+        "192.0.2.1/32-\0>show ip cef\n",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", HEADER, suffix)).is_err());
+    }
+    let terminal = fp::inspect(&format!("{}192.0.2.1->\n\n", HEADER)).unwrap();
+    assert!(!terminal.contains("withheld\t"));
+    let displayed_echo =
+        "192.0.2.1/32->show platform software ip fp active cef detail\nForwarding Table\n";
+    assert!(fp::inspect(displayed_echo).is_ok());
+}
+
+#[test]
+fn fp_explicit_other_tables_and_ipv6_arrows_are_scope_errors() {
+    for suffix in [
+        "IPv4 routes for table default/base\n",
+        "IPv4 CEF table for VRF blue\n",
+        "IPv4 routes for\0 table default/base\n",
+        "2001:db8::/64->\n",
+        "2001:db8::/64-\0>\n",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", HEADER, suffix)).is_err());
+    }
 }
 
 #[test]

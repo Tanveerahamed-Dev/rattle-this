@@ -104,8 +104,8 @@ fn recognize_framing(text: &str, layout: Layout) -> Option<Framing<'_>> {
     {
         return Some(Framing::DeviceError);
     }
-    if !matches!(layout, Layout::Fp) || !fp_prefix_arrow(text) {
-        if let Some(command) = prompt_command(text) {
+    if let Some(command) = prompt_command(text) {
+        if !matches!(layout, Layout::Fp) || !fp_prefix_arrow(text) || show_echo(command) {
             return Some(Framing::Command(command));
         }
     }
@@ -132,9 +132,12 @@ fn rib_framing(text: &str) -> Option<Framing<'_>> {
 fn cef_scope(text: &str) -> bool {
     vrf_scope(text.split_ascii_whitespace().next().unwrap_or(""))
         || text.starts_with("Forwarding Table")
-        || text.starts_with("IPv4 CEF")
         || text.starts_with("IPv6 CEF")
-        || text.starts_with("IPv4 routes for table")
+        || ipv4_table_banner(text)
+}
+
+fn ipv4_table_banner(text: &str) -> bool {
+    text.starts_with("IPv4 CEF") || text.starts_with("IPv4 routes for table")
 }
 
 fn vrf_scope(first: &str) -> bool {
@@ -176,14 +179,24 @@ fn show_command(first: &str, second: Option<&str>) -> bool {
         || (first == "do" && second == Some("show"))
 }
 
+fn show_echo(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    show_command(words.next().unwrap_or(""), words.next())
+}
+
 fn fp_scope(text: &str) -> bool {
     let mut words = text.split_ascii_whitespace();
     let first = words.next().unwrap_or("");
+    let prefix = match first.split_once("->") {
+        Some((prefix, _)) => prefix,
+        None => first,
+    };
     vrf_scope(first)
+        || ipv4_table_banner(text)
         || first.eq_ignore_ascii_case("IPv6")
         || first.eq_ignore_ascii_case("IPv6:")
         || text.starts_with("Address Family:")
-        || ipv6_prefix(first)
+        || ipv6_prefix(prefix)
         || (first.eq_ignore_ascii_case("OM")
             && words.next().unwrap_or("").eq_ignore_ascii_case("handle:"))
 }
@@ -213,14 +226,21 @@ fn fp_prefix_arrow(text: &str) -> bool {
     let Some((prefix, _)) = text.split_once("->") else {
         return false;
     };
-    let address = prefix.trim_ascii().split('/').next().unwrap_or("");
+    let Some((address, length)) = prefix.trim_ascii().split_once('/') else {
+        return false;
+    };
     let bytes = address.as_bytes();
-    // A prefix-row arrow can look like the end of a user-mode prompt.
+    // Only a CIDR-shaped prefix can make an arrow part of an ordinary body row.
     matches!(bytes.first(), Some(b'0'..=b'9'))
         && address.contains('.')
         && bytes
             .iter()
             .all(|byte| matches!(*byte, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'.'))
+        && !length.is_empty()
+        && length
+            .as_bytes()
+            .iter()
+            .all(|byte| matches!(*byte, b'0'..=b'9'))
 }
 
 fn fp_framing(text: &str) -> Option<Framing<'_>> {
