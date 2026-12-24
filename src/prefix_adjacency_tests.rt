@@ -1,0 +1,145 @@
+use super::{digest, prefix_adjacency};
+
+const ESP: &str = "edge#show platform software adjacency fp active index 0x31\nNumber of adjacency objects: 2\nAdjacency id: 0x0031 (49)\nInterface: Vlan1, IF index: 17, Link Type: MCP_LINK_IP\nEncap: 02:0:0:0:0:11:02:0:0:0:0:22:08:0\nEncap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500\nNexthop addr: 192.0.2.40\naom id: 0, HW handle: 0x00Af (created)\n";
+const QFP: &str = "edge#show platform hardware qfp active feature cef-mpls adjacency handle 0xAF\nAdj Type: : IPV4 Adjacency\nEncap Len: : 14\nL3 MTU: : 1514\nOutput UIDB: : 88\nInterface Name: Vlan1\nEncap: : 02 00 00 00 00 11 02 00 00 00 00 22 08 00\nNext Hop Address: : 192.0.2.40\n";
+const T0: &str = "2024-02-29T11:00:00Z";
+const T1: &str = "2024-02-29T11:00:01Z";
+const T2: &str = "2024-02-29T11:00:02Z";
+
+fn source(role: &str, id: &str, instant: &str, capture: &str) -> String {
+    format!(
+        "rattle-adjacency-source 1\nplane {}\nobservation-set seq-1\nacquisition {}\nissuer lab-issuer\ndevice lab-device\nrealm lab-net\nrelease lab-xe\ninstance active-0\nrouting-context global\nstart {}\nend {}\ncapture-sha256 {}\n",
+        role,
+        id,
+        instant,
+        instant,
+        digest::sha256(capture.as_bytes()),
+    )
+}
+
+fn capture(
+    query: &str,
+    key: &str,
+    id: &str,
+    optional_interface: &str,
+    flags: &str,
+    tail: &str,
+) -> String {
+    format!(
+        "edge#show platform software ip fp active cef prefix {} detail\nForwarding Table\n{} -> OBJ_ADJACENCY ({}), urpf: 49\n{}Prefix Flags: {}\naom id: 49, HW handle: 0x50 (created)\n{}",
+        query, key, id, optional_interface, flags, tail,
+    )
+}
+
+fn correlate(prefix: &str, metadata: &str) -> Result<String, String> {
+    let esp = source("esp", "esp-1", T1, ESP);
+    let qfp = source("qfp", "qfp-1", T2, QFP);
+    prefix_adjacency::correlate(metadata, prefix, &esp, ESP, &qfp, QFP)
+}
+
+fn report(prefix: &str) -> Result<String, String> {
+    correlate(prefix, &source("prefix", "prefix-1", T0, prefix))
+}
+
+#[test]
+fn prefix_adjacency_joins_id_and_keeps_both_handles_distinct() {
+    let prefix = capture(
+        "198.51.100.0/24",
+        "198.51.100.0/24",
+        "0x000031",
+        "Connected\tInterface : 17\n",
+        "Directly\tL2  attached",
+        "\nQPPB precedence : 7\nedge#\n",
+    );
+    let report = report(&prefix).unwrap();
+    assert_eq!(report.lines().count(), 45);
+    assert!(report.starts_with("rattle-prefix-adjacency-correlation\t1\nreader\tios-xe-ipv4-esp-prefix-adjacency\t1\ntier\toperator-supplied\n"));
+    assert!(report.contains("prefix-query\t1\t198.51.100.0/24\nprefix-object\t3\t198.51.100.0/24\tOBJ_ADJACENCY\t0x000031\t49\nprefix-connected-interface\t4\t17\nprefix-flags\t5\tDirectly L2 attached\nprefix-handle\t6\t49\t0x50\tcreated\nprefix-qppb\t8\t7\nprefix-join\tadjacency-id\n"));
+    assert!(report.contains(
+        "esp-handle\t8\t0\t0x00Af\tcreated\nqfp-query\t1\t0xAF\njoin\thardware-handle\n"
+    ));
+    assert!(report.ends_with("interface\tsame\nnext-hop\tsame\nmtu\tdifferent\nencapsulation\tsame\nforwarding\tunknown\ncoverage\tpartial\n"));
+    let different_id = capture(
+        "198.51.100.0/24",
+        "198.51.100.0/24",
+        "50",
+        "",
+        "unknown",
+        "",
+    );
+    assert!(self::report(&different_id).is_err());
+    let qfp_uidb = capture(
+        "198.51.100.0/24",
+        "198.51.100.0/24",
+        "49",
+        "Connected Interface: 88\n",
+        "unknown",
+        "",
+    );
+    assert!(self::report(&qfp_uidb).is_err());
+}
+
+#[test]
+fn prefix_adjacency_checks_optional_fields_and_physical_boundaries() {
+    let default = capture(
+        "0.0.0.0/0",
+        "0.0.0.0/0",
+        "49",
+        "",
+        "Default,\tDirectly L2 attached",
+        "",
+    );
+    let report_text = report(&default).unwrap();
+    assert!(report_text.contains(
+        "prefix-connected-interface\t-\t-\nprefix-flags\t4\tDefault, Directly L2 attached\n"
+    ));
+    assert!(report_text.contains("prefix-qppb\t-\t-\n"));
+    for (query, key, optional_interface, flags, tail) in [
+        ("198.51.100.0/24", "198.51.100.0/24", "\n", "unknown", ""),
+        (
+            "198.51.100.0/24",
+            "198.51.100.0/24",
+            "Connected Interface: 17\n\n",
+            "unknown",
+            "",
+        ),
+        ("198.51.100.0/24", "198.51.100.0/24", "", "unknown\n", ""),
+        ("198.51.100.0/24", "198.51.100.0/24", "", "Default", ""),
+        (
+            "198.51.100.0/24",
+            "198.51.100.0/24",
+            "",
+            "unknown",
+            "QPPB precedence: 8\n",
+        ),
+        (
+            "198.51.100.0/24",
+            "198.51.100.0/24",
+            "",
+            "unknown",
+            "edge#\n\u{1b}",
+        ),
+        ("198.51.100.0/24", "203.0.113.0/24", "", "unknown", ""),
+        ("198.51.100.1/24", "198.51.100.1/24", "", "unknown", ""),
+    ] {
+        assert!(report(&capture(query, key, "49", optional_interface, flags, tail)).is_err());
+    }
+}
+
+#[test]
+fn prefix_adjacency_requires_strict_role_time_and_distinct_acquisitions() {
+    let prefix = capture(
+        "198.51.100.0/24",
+        "198.51.100.0/24",
+        "49",
+        "",
+        "unknown",
+        "",
+    );
+    assert!(correlate(&prefix, &source("esp", "prefix-1", T0, &prefix)).is_err());
+    assert!(correlate(&prefix, &source("prefix", "prefix-1", T1, &prefix)).is_err());
+    assert!(correlate(&prefix, &source("prefix", "qfp-1", T0, &prefix)).is_err());
+    assert!(correlate(&prefix, &source("prefix", "prefix-1", T0, ESP)).is_err());
+    let other = "edge#show platform software ip fp active cef prefix 198.51.100.0/24 detail\nForwarding Table\n198.51.100.0/24 -> OBJ_LOADBALANCE (49), urpf: 49\nPrefix Flags: unknown\naom id: 49, HW handle: 0xAF (created)\n";
+    assert!(report(other).is_err());
+}

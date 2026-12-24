@@ -1,0 +1,10 @@
+branch-adj#show platform software ip fp active cef prefix 198.51.100.0/24 detail
+
+Forwarding Table
+198.51.100.0/24 -> OBJ_ADJACENCY (0x000031), urpf: 19
+Connected Interface: 17
+Prefix Flags: Directly L2 attached
+aom id: 6, HW handle: 0x55 (created)
+
+QPPB precedence: 5
+branch-adj#

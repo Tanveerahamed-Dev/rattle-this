@@ -1,12 +1,21 @@
 use std::fmt::Write;
 
-use super::adjacency_capture::{esp, qfp};
+use super::adjacency_capture::{Esp, Qfp, esp, qfp};
 use super::digest;
 use super::qfp_provenance::{Claims, claim_id, parse_claims, record};
 
-struct Source<'a> {
-    observation_set: &'a str,
-    claims: Claims<'a>,
+pub(crate) struct Source<'a> {
+    pub(crate) observation_set: &'a str,
+    pub(crate) claims: Claims<'a>,
+    metadata: &'a str,
+    capture: &'a str,
+}
+
+pub(crate) struct Pair<'a> {
+    pub(crate) esp_source: Source<'a>,
+    pub(crate) qfp_source: Source<'a>,
+    pub(crate) esp: Esp<'a>,
+    qfp: Qfp<'a>,
 }
 
 pub(crate) fn correlate(
@@ -15,6 +24,20 @@ pub(crate) fn correlate(
     qfp_metadata: &str,
     qfp_capture: &str,
 ) -> Result<String, String> {
+    let pair = read_pair(esp_metadata, esp_capture, qfp_metadata, qfp_capture)?;
+    let mut report =
+        String::from("rattle-adjacency-correlation\t1\nreader\tios-xe-ipv4-esp-qfp-handle\t1\n");
+    write_claims(&mut report, &pair);
+    write_pair(&mut report, &pair);
+    Ok(report)
+}
+
+pub(crate) fn read_pair<'a>(
+    esp_metadata: &'a str,
+    esp_capture: &'a str,
+    qfp_metadata: &'a str,
+    qfp_capture: &'a str,
+) -> Result<Pair<'a>, String> {
     let left =
         source("esp", esp_metadata, esp_capture).map_err(|error| format!("esp: {}", error))?;
     let right =
@@ -48,18 +71,34 @@ pub(crate) fn correlate(
         ));
     }
 
-    let mut report = format!(
-        "rattle-adjacency-correlation\t1\nreader\tios-xe-ipv4-esp-qfp-handle\t1\ntier\toperator-supplied\nobservation-set\t{}\nissuer\t{}\ndevice-claim\t{}\nrealm\t{}\nrelease\t{}\ninstance-claim\t{}\nrouting-context-claim\tglobal\nprompt\t{}\n",
+    Ok(Pair {
+        esp_source: left,
+        qfp_source: right,
+        esp,
+        qfp,
+    })
+}
+
+pub(crate) fn write_claims(report: &mut String, pair: &Pair<'_>) {
+    let left = &pair.esp_source;
+    let _ = writeln!(
+        report,
+        "tier\toperator-supplied\nobservation-set\t{}\nissuer\t{}\ndevice-claim\t{}\nrealm\t{}\nrelease\t{}\ninstance-claim\t{}\nrouting-context-claim\tglobal\nprompt\t{}",
         left.observation_set,
         left.claims.issuer,
         left.claims.device,
         left.claims.realm,
         left.claims.release,
         left.claims.instance,
-        esp.hostname,
+        pair.esp.hostname,
     );
-    write_source(&mut report, "esp", &left.claims, esp_metadata, esp_capture);
-    write_source(&mut report, "qfp", &right.claims, qfp_metadata, qfp_capture);
+}
+
+pub(crate) fn write_pair(report: &mut String, pair: &Pair<'_>) {
+    write_source(report, "esp", &pair.esp_source);
+    write_source(report, "qfp", &pair.qfp_source);
+    let esp = &pair.esp;
+    let qfp = &pair.qfp;
     let _ = writeln!(
         report,
         "esp-index\t{}\t{}\t{}\t{}\t{}\nesp-handle\t{}\t{}\t{}\tcreated\nqfp-query\t{}\t{}\njoin\thardware-handle",
@@ -105,10 +144,13 @@ pub(crate) fn correlate(
         comparison(esp.mtu.value == qfp.mtu.value),
         comparison(esp.encap.value == qfp.encap.value),
     );
-    Ok(report)
 }
 
-fn source<'a>(role: &str, metadata: &'a str, capture: &str) -> Result<Source<'a>, String> {
+pub(crate) fn source<'a>(
+    role: &str,
+    metadata: &'a str,
+    capture: &'a str,
+) -> Result<Source<'a>, String> {
     if !metadata.is_ascii() {
         return Err(String::from("adjacency source metadata must be ASCII"));
     }
@@ -127,16 +169,13 @@ fn source<'a>(role: &str, metadata: &'a str, capture: &str) -> Result<Source<'a>
     Ok(Source {
         observation_set,
         claims,
+        metadata,
+        capture,
     })
 }
 
-fn write_source(
-    report: &mut String,
-    role: &str,
-    claims: &Claims<'_>,
-    metadata: &str,
-    capture: &str,
-) {
+pub(crate) fn write_source(report: &mut String, role: &str, source: &Source<'_>) {
+    let claims = &source.claims;
     let _ = writeln!(
         report,
         "{}-acquisition\t{}\t{}\t{}\n{}-metadata\t{}\t{}\n{}-capture\t{}\t{}",
@@ -145,10 +184,10 @@ fn write_source(
         claims.start,
         claims.end,
         role,
-        metadata.len(),
-        digest::sha256(metadata.as_bytes()),
+        source.metadata.len(),
+        digest::sha256(source.metadata.as_bytes()),
         role,
-        capture.len(),
+        source.capture.len(),
         claims.capture_sha256,
     );
 }

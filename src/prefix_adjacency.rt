@@ -1,0 +1,246 @@
+use std::fmt::Write;
+
+use super::adjacency::{read_pair, source, write_claims, write_pair, write_source};
+use super::adjacency_capture::{
+    EspHandle, Field, Reader, esp_handle, positive_index, same_words, u32_value,
+};
+use super::ios_capture::{at, canonical_prefix};
+
+const COMMAND: &str = "show platform software ip fp active cef prefix ";
+
+struct Object<'a> {
+    id: &'a str,
+    number: u64,
+    urpf: &'a str,
+}
+
+struct PrefixObservation<'a> {
+    hostname: &'a str,
+    query: Field<&'a str>,
+    object: Field<Object<'a>>,
+    connected: Option<Field<&'a str>>,
+    flags: Field<&'static str>,
+    handle: Field<EspHandle<'a>>,
+    qppb: Option<Field<&'a str>>,
+}
+
+pub(crate) fn correlate(
+    prefix_metadata: &str,
+    prefix_capture: &str,
+    esp_metadata: &str,
+    esp_capture: &str,
+    qfp_metadata: &str,
+    qfp_capture: &str,
+) -> Result<String, String> {
+    let prefix_source = source("prefix", prefix_metadata, prefix_capture)
+        .map_err(|error| format!("prefix: {}", error))?;
+    let pair = read_pair(esp_metadata, esp_capture, qfp_metadata, qfp_capture)?;
+    let claims = &prefix_source.claims;
+    let esp_claims = &pair.esp_source.claims;
+    if prefix_source.observation_set != pair.esp_source.observation_set {
+        return Err(String::from(
+            "prefix and adjacency observation-set claims differ",
+        ));
+    }
+    if !claims.same_context(esp_claims) {
+        return Err(String::from(
+            "prefix and adjacency operator-supplied context claims differ",
+        ));
+    }
+    if claims.acquisition == esp_claims.acquisition
+        || claims.acquisition == pair.qfp_source.claims.acquisition
+    {
+        return Err(String::from(
+            "prefix correlation requires distinct acquisition identifiers",
+        ));
+    }
+    if claims.end >= esp_claims.start {
+        return Err(String::from(
+            "prefix acquisition must end before ESP acquisition starts",
+        ));
+    }
+    let prefix = parse_prefix(prefix_capture).map_err(|error| format!("prefix: {}", error))?;
+    if prefix.hostname != pair.esp.hostname {
+        return Err(String::from(
+            "prefix and adjacency capture prompt labels differ",
+        ));
+    }
+    if prefix.object.value.number != pair.esp.id.value.number {
+        return Err(String::from(
+            "prefix object ID differs from the ESP adjacency index",
+        ));
+    }
+    if let Some(connected) = &prefix.connected {
+        if connected.value != pair.esp.interface.value.index {
+            return Err(String::from(
+                "prefix connected interface differs from the ESP interface index",
+            ));
+        }
+    }
+
+    let mut report = String::from(
+        "rattle-prefix-adjacency-correlation\t1\nreader\tios-xe-ipv4-esp-prefix-adjacency\t1\n",
+    );
+    write_claims(&mut report, &pair);
+    write_source(&mut report, "prefix", &prefix_source);
+    write_prefix(&mut report, &prefix);
+    write_pair(&mut report, &pair);
+    Ok(report)
+}
+
+fn parse_prefix(capture: &str) -> Result<PrefixObservation<'_>, String> {
+    let mut reader = Reader::new(capture)?;
+    let (hostname, echo) = reader.echo()?;
+    let invalid_echo = "expected canonical IPv4 ESP prefix detail echo";
+    let cidr = echo
+        .value
+        .strip_prefix(COMMAND)
+        .and_then(|text| text.strip_suffix(" detail"))
+        .ok_or_else(|| at(echo.line, invalid_echo))?;
+    if !canonical_prefix(cidr) {
+        return Err(at(echo.line, invalid_echo));
+    }
+    let heading = reader.next("Forwarding Table heading")?;
+    if !same_words(heading.text(), "Forwarding Table") {
+        return Err(at(heading.line, "expected Forwarding Table heading"));
+    }
+    let entry = reader.next("direct prefix object")?;
+    let value = parse_object(entry.text(), cidr).ok_or_else(|| {
+        at(
+            entry.line,
+            "expected the queried direct OBJ_ADJACENCY prefix",
+        )
+    })?;
+    let mut previous = entry.line;
+    let connected = reader.optional_esp_field("Connected Interface:");
+    if let Some(field) = &connected {
+        require_adjacent(previous, field.line)?;
+        if u32_value(field.value).unwrap_or(0) == 0 {
+            return Err(at(field.line, "invalid prefix connected interface index"));
+        }
+        previous = field.line;
+    }
+    let flags = reader.esp_field("Prefix Flags:")?;
+    require_adjacent(previous, flags.line)?;
+    let flags_value = prefix_flags(flags.value, cidr.ends_with("/0"))
+        .ok_or_else(|| at(flags.line, "unsupported prefix flags"))?;
+    let handle = reader.esp_field("aom id:")?;
+    require_adjacent(flags.line, handle.line)?;
+    let handle_value = parse_handle(handle.value)
+        .ok_or_else(|| at(handle.line, "invalid created prefix hardware handle"))?;
+    let qppb = reader.optional_esp_field("QPPB precedence:");
+    if let Some(field) = &qppb {
+        if !matches!(u32_value(field.value), Some(0..=7)) {
+            return Err(at(field.line, "invalid QPPB precedence"));
+        }
+    }
+    reader.finish(hostname)?;
+    Ok(PrefixObservation {
+        hostname,
+        query: Field {
+            line: echo.line,
+            value: cidr,
+        },
+        object: Field {
+            line: entry.line,
+            value,
+        },
+        connected,
+        flags: Field {
+            line: flags.line,
+            value: flags_value,
+        },
+        handle: Field {
+            line: handle.line,
+            value: handle_value,
+        },
+        qppb,
+    })
+}
+
+fn parse_object<'a>(text: &'a str, cidr: &str) -> Option<Object<'a>> {
+    let (entry, urpf) = text.split_once(':')?;
+    let fields: Vec<&str> = entry.split_ascii_whitespace().collect();
+    let [key, "->", "OBJ_ADJACENCY", id, "urpf"] = fields.as_slice() else {
+        return None;
+    };
+    if *key != cidr {
+        return None;
+    }
+    let id = id.strip_prefix('(')?.strip_suffix("),")?;
+    let number = positive_index(id)?;
+    let urpf = urpf.trim_ascii();
+    u32_value(urpf)?;
+    Some(Object { id, number, urpf })
+}
+
+fn parse_handle(text: &str) -> Option<EspHandle<'_>> {
+    let (aom, _) = text.split_once(',')?;
+    if aom != aom.trim_ascii() {
+        return None;
+    }
+    esp_handle(text)
+}
+
+fn prefix_flags(text: &str, default: bool) -> Option<&'static str> {
+    for flags in ["unknown", "Directly L2 attached"] {
+        if same_words(text, flags) {
+            return Some(flags);
+        }
+    }
+    if default {
+        for flags in ["Default", "Default, Directly L2 attached"] {
+            if same_words(text, flags) {
+                return Some(flags);
+            }
+        }
+    }
+    None
+}
+
+fn require_adjacent(previous: usize, line: usize) -> Result<(), String> {
+    if line != previous + 1 {
+        return Err(at(
+            line,
+            "prefix object, flags, and handle records must be physically adjacent",
+        ));
+    }
+    Ok(())
+}
+
+fn write_prefix(report: &mut String, prefix: &PrefixObservation<'_>) {
+    let _ = writeln!(
+        report,
+        "prefix-query\t{}\t{}\nprefix-object\t{}\t{}\tOBJ_ADJACENCY\t{}\t{}",
+        prefix.query.line,
+        prefix.query.value,
+        prefix.object.line,
+        prefix.query.value,
+        prefix.object.value.id,
+        prefix.object.value.urpf,
+    );
+    write_optional(
+        report,
+        "prefix-connected-interface",
+        prefix.connected.as_ref(),
+    );
+    let _ = writeln!(
+        report,
+        "prefix-flags\t{}\t{}\nprefix-handle\t{}\t{}\t{}\tcreated",
+        prefix.flags.line,
+        prefix.flags.value,
+        prefix.handle.line,
+        prefix.handle.value.aom,
+        prefix.handle.value.token,
+    );
+    write_optional(report, "prefix-qppb", prefix.qppb.as_ref());
+    report.push_str("prefix-join\tadjacency-id\n");
+}
+
+fn write_optional(report: &mut String, label: &str, field: Option<&Field<&str>>) {
+    if let Some(field) = field {
+        let _ = writeln!(report, "{}\t{}\t{}", label, field.line, field.value);
+    } else {
+        let _ = writeln!(report, "{}\t-\t-", label);
+    }
+}

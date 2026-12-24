@@ -15,6 +15,7 @@ pub(crate) struct Field<T> {
 pub(crate) struct AdjacencyId<'a> {
     pub(crate) hex: &'a str,
     pub(crate) decimal: &'a str,
+    pub(crate) number: u64,
 }
 
 pub(crate) struct EspInterface<'a> {
@@ -50,13 +51,13 @@ pub(crate) struct Qfp<'a> {
     pub(crate) encap: Field<[u8; 14]>,
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     records: Vec<Record<'a>>,
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(capture: &'a str) -> Result<Reader<'a>, String> {
+    pub(crate) fn new(capture: &'a str) -> Result<Reader<'a>, String> {
         Ok(Reader {
             records: physical_records(
                 capture,
@@ -67,7 +68,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn next(&mut self, expected: &str) -> Result<Record<'a>, String> {
+    pub(crate) fn next(&mut self, expected: &str) -> Result<Record<'a>, String> {
         let record = self
             .records
             .get(self.position)
@@ -77,7 +78,7 @@ impl<'a> Reader<'a> {
         Ok(record)
     }
 
-    fn echo(&mut self) -> Result<(&'a str, Field<&'a str>), String> {
+    pub(crate) fn echo(&mut self) -> Result<(&'a str, Field<&'a str>), String> {
         let record = self.next("command echo")?;
         let (hostname, command) = exact_echo(record.raw)
             .ok_or_else(|| at(record.line, "invalid adjacency capture command echo"))?;
@@ -90,11 +91,21 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn esp_field(&mut self, label: &str) -> Result<Field<&'a str>, String> {
+    pub(crate) fn esp_field(&mut self, label: &str) -> Result<Field<&'a str>, String> {
         let record = self.next(label)?;
         let value = esp_value(record.text(), label)
             .ok_or_else(|| at(record.line, &format!("expected {}", label)))?;
         Ok(Field {
+            line: record.line,
+            value,
+        })
+    }
+
+    pub(crate) fn optional_esp_field(&mut self, label: &str) -> Option<Field<&'a str>> {
+        let record = self.records.get(self.position)?;
+        let value = esp_value(record.text(), label)?;
+        self.position += 1;
+        Some(Field {
             line: record.line,
             value,
         })
@@ -146,7 +157,7 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
-    fn finish(&self, hostname: &str) -> Result<(), String> {
+    pub(crate) fn finish(&self, hostname: &str) -> Result<(), String> {
         if let Some(record) = self.records.get(self.position) {
             if record.text().strip_suffix('#') != Some(hostname) {
                 return Err(at(record.line, "unexpected adjacency capture record"));
@@ -172,14 +183,8 @@ pub(crate) fn esp(capture: &str) -> Result<Esp<'_>, String> {
         .value
         .strip_prefix(ESP_ECHO)
         .ok_or_else(|| at(echo.line, "expected ESP adjacency index command"))?;
-    let number = match index.strip_prefix("0x") {
-        Some(digits) => hex(digits, 8),
-        None => u32_value(index).map(|value| value as u64),
-    }
-    .ok_or_else(|| at(echo.line, "invalid ESP adjacency index"))?;
-    if number == 0 {
-        return Err(at(echo.line, "invalid ESP adjacency index"));
-    }
+    let number =
+        positive_index(index).ok_or_else(|| at(echo.line, "invalid ESP adjacency index"))?;
 
     let count = reader.esp_field("Number of adjacency objects:")?;
     if !positive_u32(count.value) {
@@ -349,7 +354,7 @@ fn same_esp_record(text: &str, expected: &str) -> bool {
     same_words(text, expected)
 }
 
-fn same_words(left: &str, right: &str) -> bool {
+pub(crate) fn same_words(left: &str, right: &str) -> bool {
     let mut actual = left.split_ascii_whitespace();
     for expected in right.split_ascii_whitespace() {
         if actual.next() != Some(expected) {
@@ -359,11 +364,22 @@ fn same_words(left: &str, right: &str) -> bool {
     actual.next().is_none()
 }
 
-fn u32_value(text: &str) -> Option<u32> {
+pub(crate) fn u32_value(text: &str) -> Option<u32> {
     if text.len() > 1 && text.starts_with('0') {
         return None;
     }
     decimal(text, u32::MAX)
+}
+
+pub(crate) fn positive_index(text: &str) -> Option<u64> {
+    let number = match text.strip_prefix("0x") {
+        Some(digits) => hex(digits, 8)?,
+        None => u32_value(text)? as u64,
+    };
+    if number == 0 {
+        return None;
+    }
+    Some(number)
 }
 
 fn positive_u32(text: &str) -> bool {
@@ -426,6 +442,7 @@ fn esp_id(text: &str, index: u64) -> Option<AdjacencyId<'_>> {
     Some(AdjacencyId {
         hex: id_hex,
         decimal: id_dec,
+        number: printed,
     })
 }
 
@@ -455,7 +472,7 @@ fn esp_mtu(text: &str) -> Option<&str> {
     Some(mtu)
 }
 
-fn esp_handle(text: &str) -> Option<EspHandle<'_>> {
+pub(crate) fn esp_handle(text: &str) -> Option<EspHandle<'_>> {
     let (aom, handle) = text.split_once(',')?;
     let aom = aom.trim_ascii();
     u32_value(aom)?;
