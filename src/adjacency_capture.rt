@@ -1,0 +1,472 @@
+use super::fp::unsigned;
+use super::ingest::{decimal, ipv4};
+use super::ios_capture::at;
+use super::qfp::{Record, exact_echo, physical_records};
+
+const ESP_ECHO: &str = "show platform software adjacency fp active index ";
+const QFP_ECHO: &str = "show platform hardware qfp active feature cef-mpls adjacency handle ";
+const QFP_ABBREVIATION: &str = "show pla hard qfp act feature cef-mpls adjacency handle ";
+
+pub(crate) struct Field<T> {
+    pub(crate) line: usize,
+    pub(crate) value: T,
+}
+
+pub(crate) struct AdjacencyId<'a> {
+    pub(crate) hex: &'a str,
+    pub(crate) decimal: &'a str,
+}
+
+pub(crate) struct EspInterface<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) index: &'a str,
+}
+
+pub(crate) struct EspHandle<'a> {
+    pub(crate) aom: &'a str,
+    pub(crate) token: &'a str,
+    pub(crate) number: u64,
+}
+
+pub(crate) struct Esp<'a> {
+    pub(crate) hostname: &'a str,
+    pub(crate) query: Field<&'a str>,
+    pub(crate) id: Field<AdjacencyId<'a>>,
+    pub(crate) handle: Field<EspHandle<'a>>,
+    pub(crate) interface: Field<EspInterface<'a>>,
+    pub(crate) next_hop: Field<&'a str>,
+    pub(crate) mtu: Field<&'a str>,
+    pub(crate) encap: Field<[u8; 14]>,
+}
+
+pub(crate) struct Qfp<'a> {
+    pub(crate) hostname: &'a str,
+    pub(crate) query: Field<&'a str>,
+    pub(crate) handle_number: u64,
+    pub(crate) interface: Field<&'a str>,
+    pub(crate) uidb: Field<&'a str>,
+    pub(crate) next_hop: Field<&'a str>,
+    pub(crate) mtu: Field<&'a str>,
+    pub(crate) encap: Field<[u8; 14]>,
+}
+
+struct Reader<'a> {
+    records: Vec<Record<'a>>,
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(capture: &'a str) -> Result<Reader<'a>, String> {
+        Ok(Reader {
+            records: physical_records(
+                capture,
+                "invalid physical adjacency capture line",
+                "paged adjacency capture is outside the profile",
+            )?,
+            position: 0,
+        })
+    }
+
+    fn next(&mut self, expected: &str) -> Result<Record<'a>, String> {
+        let record = self
+            .records
+            .get(self.position)
+            .copied()
+            .ok_or_else(|| format!("missing adjacency capture {}", expected))?;
+        self.position += 1;
+        Ok(record)
+    }
+
+    fn echo(&mut self) -> Result<(&'a str, Field<&'a str>), String> {
+        let record = self.next("command echo")?;
+        let (hostname, command) = exact_echo(record.raw)
+            .ok_or_else(|| at(record.line, "invalid adjacency capture command echo"))?;
+        Ok((
+            hostname,
+            Field {
+                line: record.line,
+                value: command,
+            },
+        ))
+    }
+
+    fn esp_field(&mut self, label: &str) -> Result<Field<&'a str>, String> {
+        let record = self.next(label)?;
+        let value = esp_value(record.text(), label)
+            .ok_or_else(|| at(record.line, &format!("expected {}", label)))?;
+        Ok(Field {
+            line: record.line,
+            value,
+        })
+    }
+
+    fn optional_esp(&mut self, expected: &[&str]) {
+        if let Some(record) = self.records.get(self.position) {
+            if expected
+                .iter()
+                .any(|text| same_esp_record(record.text(), text))
+            {
+                self.position += 1;
+            }
+        }
+    }
+
+    fn qfp_field(&mut self, label: &str, doubled: bool) -> Result<Field<&'a str>, String> {
+        let record = self.next(label)?;
+        let value = field_value(record.text(), label, doubled)
+            .ok_or_else(|| at(record.line, &format!("expected QFP {}", label)))?;
+        Ok(Field {
+            line: record.line,
+            value,
+        })
+    }
+
+    fn optional_qfp(&mut self, label: &str, value_kind: OptionalValue) -> Result<bool, String> {
+        let Some(record) = self.records.get(self.position) else {
+            return Ok(false);
+        };
+        let Some((key, _)) = record.text().split_once(':') else {
+            return Ok(false);
+        };
+        if !same_words(key, label) {
+            return Ok(false);
+        }
+        let value = self.qfp_field(label, true)?;
+        let valid = match value_kind {
+            OptionalValue::Zero => value.value == "0",
+            OptionalValue::Decimal => u32_value(value.value).is_some(),
+            OptionalValue::Pointer => {
+                let digits = value.value.strip_prefix("0x").unwrap_or(value.value);
+                hex(digits, 16).is_some()
+            }
+        };
+        if !valid {
+            return Err(at(value.line, &format!("invalid QFP {}", label)));
+        }
+        Ok(true)
+    }
+
+    fn finish(&self, hostname: &str) -> Result<(), String> {
+        if let Some(record) = self.records.get(self.position) {
+            if record.text().strip_suffix('#') != Some(hostname) {
+                return Err(at(record.line, "unexpected adjacency capture record"));
+            }
+            if let Some(extra) = self.records.get(self.position + 1) {
+                return Err(at(extra.line, "unexpected content after terminal prompt"));
+            }
+        }
+        Ok(())
+    }
+}
+
+enum OptionalValue {
+    Zero,
+    Decimal,
+    Pointer,
+}
+
+pub(crate) fn esp(capture: &str) -> Result<Esp<'_>, String> {
+    let mut reader = Reader::new(capture)?;
+    let (hostname, echo) = reader.echo()?;
+    let index = echo
+        .value
+        .strip_prefix(ESP_ECHO)
+        .ok_or_else(|| at(echo.line, "expected ESP adjacency index command"))?;
+    let number = match index.strip_prefix("0x") {
+        Some(digits) => hex(digits, 8),
+        None => u32_value(index).map(|value| value as u64),
+    }
+    .ok_or_else(|| at(echo.line, "invalid ESP adjacency index"))?;
+    if number == 0 {
+        return Err(at(echo.line, "invalid ESP adjacency index"));
+    }
+
+    let count = reader.esp_field("Number of adjacency objects:")?;
+    if !positive_u32(count.value) {
+        return Err(at(count.line, "invalid ESP adjacency object count"));
+    }
+    let id = reader.esp_field("Adjacency id:")?;
+    let ids = esp_id(id.value, number).ok_or_else(|| {
+        at(
+            id.line,
+            "ESP printed adjacency ID differs from the query or is invalid",
+        )
+    })?;
+    let interface = reader.esp_field("Interface:")?;
+    let interface_value = esp_interface(interface.value)
+        .ok_or_else(|| at(interface.line, "invalid ESP adjacency interface"))?;
+    let encap = reader.esp_field("Encap:")?;
+    let bytes: Vec<&str> = encap.value.split(':').collect();
+    let rewrite = encap_bytes(&bytes, 1)
+        .ok_or_else(|| at(encap.line, "invalid ESP untagged IPv4 ARPA encapsulation"))?;
+    let length = reader.esp_field("Encap Length:")?;
+    let mtu = esp_mtu(length.value).ok_or_else(|| {
+        at(
+            length.line,
+            "invalid ESP adjacency encapsulation length, type or MTU",
+        )
+    })?;
+    reader.optional_esp(&["Flags: no-l3-inject", "Flags: unknown"]);
+    reader.optional_esp(&["Incomplete behavior type: None"]);
+    reader.optional_esp(&["Fixup: unknown"]);
+    reader.optional_esp(&["Fixup_Flags_2: unknown"]);
+    let next_hop = reader.esp_field("Nexthop addr:")?;
+    ipv4(next_hop.value).map_err(|error| at(next_hop.line, error))?;
+    reader.optional_esp(&["IP FRR MCP_ADJ_IPFRR_NONE 0"]);
+    let handle = reader.esp_field("aom id:")?;
+    let handle_value = esp_handle(handle.value)
+        .ok_or_else(|| at(handle.line, "invalid ESP created adjacency hardware handle"))?;
+    reader.finish(hostname)?;
+
+    Ok(Esp {
+        hostname,
+        query: Field {
+            line: echo.line,
+            value: index,
+        },
+        id: Field {
+            line: id.line,
+            value: ids,
+        },
+        handle: Field {
+            line: handle.line,
+            value: handle_value,
+        },
+        interface: Field {
+            line: interface.line,
+            value: interface_value,
+        },
+        next_hop,
+        mtu: Field {
+            line: length.line,
+            value: mtu,
+        },
+        encap: Field {
+            line: encap.line,
+            value: rewrite,
+        },
+    })
+}
+
+pub(crate) fn qfp(capture: &str) -> Result<Qfp<'_>, String> {
+    let mut reader = Reader::new(capture)?;
+    let (hostname, echo) = reader.echo()?;
+    let handle = echo
+        .value
+        .strip_prefix(QFP_ECHO)
+        .or_else(|| echo.value.strip_prefix(QFP_ABBREVIATION))
+        .ok_or_else(|| at(echo.line, "expected QFP adjacency handle command"))?;
+    let handle_number = hardware_handle(handle)
+        .ok_or_else(|| at(echo.line, "invalid QFP adjacency hardware handle"))?;
+    let adj_type = reader.qfp_field("Adj Type", true)?;
+    if !same_words(adj_type.value, "IPV4 Adjacency") {
+        return Err(at(adj_type.line, "unsupported QFP adjacency type"));
+    }
+    let length = reader.qfp_field("Encap Len", true)?;
+    if length.value != "14" {
+        return Err(at(length.line, "expected a 14-byte QFP encapsulation"));
+    }
+    let mtu = reader.qfp_field("L3 MTU", true)?;
+    if !valid_mtu(mtu.value) {
+        return Err(at(mtu.line, "invalid QFP adjacency MTU"));
+    }
+    reader.optional_qfp("Adj Flags", OptionalValue::Zero)?;
+    reader.optional_qfp("Fixup Flags", OptionalValue::Zero)?;
+    let uidb = reader.qfp_field("Output UIDB", true)?;
+    if !uidb.value.is_empty() && u32_value(uidb.value).is_none() {
+        return Err(at(uidb.line, "invalid QFP Output UIDB"));
+    }
+    let interface = reader.qfp_field("Interface Name", false)?;
+    if !interface_name(interface.value) {
+        return Err(at(interface.line, "invalid QFP adjacency interface name"));
+    }
+    let encap = reader.qfp_field("Encap", true)?;
+    let bytes: Vec<&str> = encap.value.split_ascii_whitespace().collect();
+    let rewrite = encap_bytes(&bytes, 2)
+        .ok_or_else(|| at(encap.line, "invalid QFP untagged IPv4 ARPA encapsulation"))?;
+    let next_hop = reader.qfp_field("Next Hop Address", true)?;
+    ipv4(next_hop.value).map_err(|error| at(next_hop.line, error))?;
+    reader.optional_qfp("Lisp Fixup HW Ptr", OptionalValue::Pointer)?;
+    reader.optional_qfp("Next HW OCE Ptr", OptionalValue::Pointer)?;
+    reader.optional_qfp("CM HW Ptr", OptionalValue::Decimal)?;
+    if !reader.optional_qfp("Fixup_Falgs_2", OptionalValue::Zero)? {
+        reader.optional_qfp("Fixup_Flags_2", OptionalValue::Zero)?;
+    }
+    reader.finish(hostname)?;
+
+    Ok(Qfp {
+        hostname,
+        query: Field {
+            line: echo.line,
+            value: handle,
+        },
+        handle_number,
+        interface,
+        uidb: Field {
+            line: uidb.line,
+            value: if uidb.value.is_empty() {
+                "unknown"
+            } else {
+                uidb.value
+            },
+        },
+        next_hop,
+        mtu,
+        encap: Field {
+            line: encap.line,
+            value: rewrite,
+        },
+    })
+}
+
+fn esp_value<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    let value = field_value(text, label.strip_suffix(':')?, false)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(value)
+}
+
+fn field_value<'a>(text: &'a str, label: &str, doubled: bool) -> Option<&'a str> {
+    let (key, value) = text.split_once(':')?;
+    if !same_words(key, label) {
+        return None;
+    }
+    let value = value.trim_ascii();
+    if doubled {
+        return Some(value.strip_prefix(':')?.trim_ascii());
+    }
+    Some(value)
+}
+
+fn same_esp_record(text: &str, expected: &str) -> bool {
+    if let Some((label, value)) = expected.split_once(':') {
+        if let Some(actual) = field_value(text, label, false) {
+            return same_words(actual, value);
+        }
+        return false;
+    }
+    same_words(text, expected)
+}
+
+fn same_words(left: &str, right: &str) -> bool {
+    let mut actual = left.split_ascii_whitespace();
+    for expected in right.split_ascii_whitespace() {
+        if actual.next() != Some(expected) {
+            return false;
+        }
+    }
+    actual.next().is_none()
+}
+
+fn u32_value(text: &str) -> Option<u32> {
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    decimal(text, u32::MAX)
+}
+
+fn positive_u32(text: &str) -> bool {
+    u32_value(text).unwrap_or(0) > 0
+}
+
+fn valid_mtu(text: &str) -> bool {
+    matches!(u32_value(text), Some(1..=65535))
+}
+
+fn hex(text: &str, max_width: usize) -> Option<u64> {
+    if text.is_empty() || text.len() > max_width {
+        return None;
+    }
+    unsigned(text, 16)
+}
+
+fn hardware_handle(text: &str) -> Option<u64> {
+    let number = hex(text.strip_prefix("0x")?, 16)?;
+    if number == 0 {
+        return None;
+    }
+    Some(number)
+}
+
+fn interface_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !text.eq_ignore_ascii_case("unknown") && !text.eq_ignore_ascii_case("none")
+        && bytes.len() <= 128 && matches!(bytes.first(), Some(b'A'..=b'Z' | b'a'..=b'z'))
+        && bytes.iter().all(|byte| {
+            matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'/' | b'-')
+        })
+}
+
+fn encap_bytes(fields: &[&str], min_width: usize) -> Option<[u8; 14]> {
+    if fields.len() != 14 {
+        return None;
+    }
+    let mut bytes = [0u8; 14];
+    for (index, field) in fields.iter().enumerate() {
+        if field.len() < min_width {
+            return None;
+        }
+        bytes[index] = hex(field, 2)? as u8;
+    }
+    if bytes[12] != 8 || bytes[13] != 0 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn esp_id(text: &str, index: u64) -> Option<AdjacencyId<'_>> {
+    let mut fields = text.split_ascii_whitespace();
+    let id_hex = fields.next()?;
+    let id_dec = fields.next()?.strip_prefix('(')?.strip_suffix(')')?;
+    let printed = hex(id_hex.strip_prefix("0x")?, 8)?;
+    if fields.next().is_some() || printed != index || u32_value(id_dec)? as u64 != index {
+        return None;
+    }
+    Some(AdjacencyId {
+        hex: id_hex,
+        decimal: id_dec,
+    })
+}
+
+fn esp_interface(text: &str) -> Option<EspInterface<'_>> {
+    let mut fields = text.split(',');
+    let name = fields.next()?.trim_ascii();
+    let index = esp_value(fields.next()?, "IF index:")?;
+    let link = esp_value(fields.next()?, "Link Type:")?;
+    if fields.next().is_some()
+        || !interface_name(name)
+        || !positive_u32(index)
+        || link != "MCP_LINK_IP"
+    {
+        return None;
+    }
+    Some(EspInterface { name, index })
+}
+
+fn esp_mtu(text: &str) -> Option<&str> {
+    let mut fields = text.split(',');
+    let length = fields.next()?.trim_ascii();
+    let kind = esp_value(fields.next()?, "Encap Type:")?;
+    let mtu = esp_value(fields.next()?, "MTU:")?;
+    if fields.next().is_some() || length != "14" || kind != "MCP_ET_ARPA" || !valid_mtu(mtu) {
+        return None;
+    }
+    Some(mtu)
+}
+
+fn esp_handle(text: &str) -> Option<EspHandle<'_>> {
+    let (aom, handle) = text.split_once(',')?;
+    let aom = aom.trim_ascii();
+    u32_value(aom)?;
+    let mut fields = esp_value(handle, "HW handle:")?.split_ascii_whitespace();
+    let token = fields.next()?;
+    if fields.next() != Some("(created)") || fields.next().is_some() {
+        return None;
+    }
+    Some(EspHandle {
+        aom,
+        token,
+        number: hardware_handle(token)?,
+    })
+}

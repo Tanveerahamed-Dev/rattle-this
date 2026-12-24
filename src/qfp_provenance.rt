@@ -5,16 +5,26 @@ use super::ingest::identifier;
 use super::qfp::{self, Observation};
 use super::rib_receipt::utc_timestamp;
 
-struct Claims<'a> {
-    acquisition: &'a str,
-    issuer: &'a str,
-    device: &'a str,
-    realm: &'a str,
-    release: &'a str,
-    instance: &'a str,
-    start: &'a str,
-    end: &'a str,
-    capture_sha256: &'a str,
+pub(crate) struct Claims<'a> {
+    pub(crate) acquisition: &'a str,
+    pub(crate) issuer: &'a str,
+    pub(crate) device: &'a str,
+    pub(crate) realm: &'a str,
+    pub(crate) release: &'a str,
+    pub(crate) instance: &'a str,
+    pub(crate) start: &'a str,
+    pub(crate) end: &'a str,
+    pub(crate) capture_sha256: &'a str,
+}
+
+impl Claims<'_> {
+    pub(crate) fn same_context(&self, other: &Claims<'_>) -> bool {
+        self.issuer == other.issuer
+            && self.device == other.device
+            && self.realm == other.realm
+            && self.release == other.release
+            && self.instance == other.instance
+    }
 }
 
 struct Acquisition<'a> {
@@ -41,12 +51,7 @@ pub(crate) fn correlate(
             "QFP correlation requires distinct acquisition identifiers",
         ));
     }
-    if basis.issuer != target.issuer
-        || basis.device != target.device
-        || basis.realm != target.realm
-        || basis.release != target.release
-        || basis.instance != target.instance
-    {
+    if !basis.same_context(target) {
         return Err(String::from("QFP operator-supplied context claims differ"));
     }
     // The UTC validator admits one fixed-width Gregorian form, which sorts chronologically.
@@ -113,6 +118,10 @@ fn parse_metadata(metadata: &str) -> Result<Claims<'_>, String> {
     if lines.next() != Some("rattle-qfp-source 1") {
         return Err(String::from("expected rattle-qfp-source 1"));
     }
+    parse_claims(lines)
+}
+
+pub(crate) fn parse_claims<'a>(mut lines: std::str::Lines<'a>) -> Result<Claims<'a>, String> {
     let acquisition = claim_id(record(lines.next(), "acquisition")?, "acquisition")?;
     let issuer = claim_id(record(lines.next(), "issuer")?, "issuer")?;
     let device = claim_id(record(lines.next(), "device")?, "device")?;
@@ -156,14 +165,14 @@ fn parse_metadata(metadata: &str) -> Result<Claims<'_>, String> {
     })
 }
 
-fn record<'a>(line: Option<&'a str>, expected: &str) -> Result<&'a str, String> {
+pub(crate) fn record<'a>(line: Option<&'a str>, expected: &str) -> Result<&'a str, String> {
     match line.and_then(|text| text.split_once(' ')) {
         Some((key, value)) if key == expected => Ok(value),
         _ => Err(format!("expected QFP source {} record", expected)),
     }
 }
 
-fn claim_id<'a>(text: &'a str, key: &str) -> Result<&'a str, String> {
+pub(crate) fn claim_id<'a>(text: &'a str, key: &str) -> Result<&'a str, String> {
     if text == "-" || text.eq_ignore_ascii_case("unknown") || identifier(text).is_err() {
         return Err(format!("invalid QFP source {} identifier", key));
     }

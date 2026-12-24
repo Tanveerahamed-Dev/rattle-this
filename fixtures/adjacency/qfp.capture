@@ -1,0 +1,15 @@
+branch-adj# show pla hard qfp act feature cef-mpls adjacency handle 0xAF
+Adj Type: : IPV4 Adjacency
+Encap Len: : 14
+L3 MTU: : 1514
+Adj Flags: : 0
+Fixup Flags: : 0
+Output UIDB: :
+Interface Name: GigabitEthernet0/0/1
+Encap: : 02 00 00 00 00 11 02 00 00 00 00 22 08 00
+Next Hop Address: : 192.0.2.41
+Lisp Fixup HW Ptr: : 0x0
+Next HW OCE Ptr: : 0
+CM  HW	 Ptr:: 0
+Fixup_Falgs_2: : 0
+branch-adj#

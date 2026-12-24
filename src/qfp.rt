@@ -37,13 +37,14 @@ const OCE_METADATA: &[&str] = &[
     "Oce Chain",
 ];
 
-struct Record<'a> {
-    line: usize,
-    raw: &'a str,
+#[derive(Clone, Copy)]
+pub(crate) struct Record<'a> {
+    pub(crate) line: usize,
+    pub(crate) raw: &'a str,
 }
 
 impl<'a> Record<'a> {
-    fn text(&self) -> &'a str {
+    pub(crate) fn text(&self) -> &'a str {
         self.raw.trim_ascii()
     }
 }
@@ -96,7 +97,12 @@ pub fn inspect(text: &str) -> Result<String, String> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Observation<'_>, String> {
-    let mut records = physical_records(text)?.into_iter();
+    let mut records = physical_records(
+        text,
+        "invalid physical QFP capture line",
+        "paged QFP capture is outside the exact prefix profile",
+    )?
+    .into_iter();
     let echo = records
         .next()
         .ok_or_else(|| String::from("QFP capture requires the exact prefix query echo"))?;
@@ -176,20 +182,21 @@ pub(crate) fn parse(text: &str) -> Result<Observation<'_>, String> {
     })
 }
 
-fn physical_records(text: &str) -> Result<Vec<Record<'_>>, String> {
+pub(crate) fn physical_records<'a>(
+    text: &'a str,
+    invalid_line: &str,
+    paged: &str,
+) -> Result<Vec<Record<'a>>, String> {
     check_capture(text)?;
     let mut records = Vec::new();
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
         check_record(line, raw)?;
         if !raw.as_bytes().iter().all(|byte| physical_byte(*byte)) {
-            return Err(at(line, "invalid physical QFP capture line"));
+            return Err(at(line, invalid_line));
         }
         if raw.contains("--More--") {
-            return Err(at(
-                line,
-                "paged QFP capture is outside the exact prefix profile",
-            ));
+            return Err(at(line, paged));
         }
         if !raw.trim_ascii().is_empty() {
             records.push(Record { line, raw });
@@ -199,15 +206,7 @@ fn physical_records(text: &str) -> Result<Vec<Record<'_>>, String> {
 }
 
 fn query(raw: &str) -> Option<Query<'_>> {
-    let (hostname, echo) = raw.split_once('#')?;
-    if hostname.is_empty()
-        || !hostname.as_bytes().iter().all(
-            |byte| matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'),
-        )
-    {
-        return None;
-    }
-    let echo = echo.strip_prefix(' ').unwrap_or(echo);
+    let (hostname, echo) = exact_echo(raw)?;
     let cidr = echo.strip_prefix(COMMAND)?.strip_suffix(" exact")?;
     let (_, length) = cidr.split_once('/')?;
     if !matches!(length, "24" | "32") {
@@ -218,6 +217,18 @@ fn query(raw: &str) -> Option<Query<'_>> {
         cidr,
         prefix: prefix(cidr).ok()?,
     })
+}
+
+pub(crate) fn exact_echo(raw: &str) -> Option<(&str, &str)> {
+    let (hostname, echo) = raw.split_once('#')?;
+    if hostname.is_empty()
+        || !hostname.as_bytes().iter().all(
+            |byte| matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'),
+        )
+    {
+        return None;
+    }
+    Some((hostname, echo.strip_prefix(' ').unwrap_or(echo)))
 }
 
 fn hw_words(text: &str) -> Option<[&str; 4]> {

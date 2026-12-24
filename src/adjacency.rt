@@ -1,0 +1,168 @@
+use std::fmt::Write;
+
+use super::adjacency_capture::{esp, qfp};
+use super::digest;
+use super::qfp_provenance::{Claims, claim_id, parse_claims, record};
+
+struct Source<'a> {
+    observation_set: &'a str,
+    claims: Claims<'a>,
+}
+
+pub(crate) fn correlate(
+    esp_metadata: &str,
+    esp_capture: &str,
+    qfp_metadata: &str,
+    qfp_capture: &str,
+) -> Result<String, String> {
+    let left =
+        source("esp", esp_metadata, esp_capture).map_err(|error| format!("esp: {}", error))?;
+    let right =
+        source("qfp", qfp_metadata, qfp_capture).map_err(|error| format!("qfp: {}", error))?;
+    if left.observation_set != right.observation_set {
+        return Err(String::from("adjacency observation-set claims differ"));
+    }
+    if left.claims.acquisition == right.claims.acquisition {
+        return Err(String::from(
+            "adjacency correlation requires distinct acquisition identifiers",
+        ));
+    }
+    if !left.claims.same_context(&right.claims) {
+        return Err(String::from(
+            "adjacency operator-supplied context claims differ",
+        ));
+    }
+    if left.claims.end >= right.claims.start {
+        return Err(String::from(
+            "ESP acquisition must end before QFP acquisition starts",
+        ));
+    }
+    let esp = esp(esp_capture).map_err(|error| format!("esp: {}", error))?;
+    let qfp = qfp(qfp_capture).map_err(|error| format!("qfp: {}", error))?;
+    if esp.hostname != qfp.hostname {
+        return Err(String::from("adjacency capture prompt labels differ"));
+    }
+    if esp.handle.value.number != qfp.handle_number {
+        return Err(String::from(
+            "ESP hardware handle differs from the QFP query handle",
+        ));
+    }
+
+    let mut report = format!(
+        "rattle-adjacency-correlation\t1\nreader\tios-xe-ipv4-esp-qfp-handle\t1\ntier\toperator-supplied\nobservation-set\t{}\nissuer\t{}\ndevice-claim\t{}\nrealm\t{}\nrelease\t{}\ninstance-claim\t{}\nrouting-context-claim\tglobal\nprompt\t{}\n",
+        left.observation_set,
+        left.claims.issuer,
+        left.claims.device,
+        left.claims.realm,
+        left.claims.release,
+        left.claims.instance,
+        esp.hostname,
+    );
+    write_source(&mut report, "esp", &left.claims, esp_metadata, esp_capture);
+    write_source(&mut report, "qfp", &right.claims, qfp_metadata, qfp_capture);
+    let _ = writeln!(
+        report,
+        "esp-index\t{}\t{}\t{}\t{}\t{}\nesp-handle\t{}\t{}\t{}\tcreated\nqfp-query\t{}\t{}\njoin\thardware-handle",
+        esp.query.line,
+        esp.query.value,
+        esp.id.line,
+        esp.id.value.hex,
+        esp.id.value.decimal,
+        esp.handle.line,
+        esp.handle.value.aom,
+        esp.handle.value.token,
+        qfp.query.line,
+        qfp.query.value,
+    );
+    let _ = writeln!(
+        report,
+        "esp-interface\t{}\t{}\t{}\nqfp-interface\t{}\t{}\t{}\t{}\nesp-next-hop\t{}\t{}\nqfp-next-hop\t{}\t{}\nesp-mtu\t{}\t{}\nqfp-mtu\t{}\t{}\nesp-encap\t{}\t{}\nqfp-encap\t{}\t{}",
+        esp.interface.line,
+        esp.interface.value.name,
+        esp.interface.value.index,
+        qfp.interface.line,
+        qfp.interface.value,
+        qfp.uidb.line,
+        qfp.uidb.value,
+        esp.next_hop.line,
+        esp.next_hop.value,
+        qfp.next_hop.line,
+        qfp.next_hop.value,
+        esp.mtu.line,
+        esp.mtu.value,
+        qfp.mtu.line,
+        qfp.mtu.value,
+        esp.encap.line,
+        normalized_encap(&esp.encap.value),
+        qfp.encap.line,
+        normalized_encap(&qfp.encap.value),
+    );
+    let _ = writeln!(
+        report,
+        "interface\t{}\nnext-hop\t{}\nmtu\t{}\nencapsulation\t{}\nforwarding\tunknown\ncoverage\tpartial",
+        comparison(esp.interface.value.name == qfp.interface.value),
+        comparison(esp.next_hop.value == qfp.next_hop.value),
+        comparison(esp.mtu.value == qfp.mtu.value),
+        comparison(esp.encap.value == qfp.encap.value),
+    );
+    Ok(report)
+}
+
+fn source<'a>(role: &str, metadata: &'a str, capture: &str) -> Result<Source<'a>, String> {
+    if !metadata.is_ascii() {
+        return Err(String::from("adjacency source metadata must be ASCII"));
+    }
+    let mut lines = metadata.lines();
+    if lines.next() != Some("rattle-adjacency-source 1") {
+        return Err(String::from("expected rattle-adjacency-source 1"));
+    }
+    if record(lines.next(), "plane")? != role {
+        return Err(format!("expected adjacency plane {}", role));
+    }
+    let observation_set = claim_id(record(lines.next(), "observation-set")?, "observation-set")?;
+    let claims = parse_claims(lines)?;
+    if digest::sha256(capture.as_bytes()) != claims.capture_sha256 {
+        return Err(String::from("adjacency source capture digest mismatch"));
+    }
+    Ok(Source {
+        observation_set,
+        claims,
+    })
+}
+
+fn write_source(
+    report: &mut String,
+    role: &str,
+    claims: &Claims<'_>,
+    metadata: &str,
+    capture: &str,
+) {
+    let _ = writeln!(
+        report,
+        "{}-acquisition\t{}\t{}\t{}\n{}-metadata\t{}\t{}\n{}-capture\t{}\t{}",
+        role,
+        claims.acquisition,
+        claims.start,
+        claims.end,
+        role,
+        metadata.len(),
+        digest::sha256(metadata.as_bytes()),
+        role,
+        capture.len(),
+        claims.capture_sha256,
+    );
+}
+
+fn normalized_encap(bytes: &[u8; 14]) -> String {
+    let hex = b"0123456789abcdef";
+    let mut text = String::new();
+    for &byte in bytes {
+        text.push(hex[(byte >> 4) as usize] as char);
+        text.push(hex[(byte & 15) as usize] as char);
+    }
+    text
+}
+
+fn comparison(matches: bool) -> &'static str {
+    if matches { "same" } else { "different" }
+}

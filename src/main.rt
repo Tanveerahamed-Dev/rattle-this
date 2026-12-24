@@ -4,6 +4,8 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 
+mod adjacency;
+mod adjacency_capture;
 mod cef;
 mod digest;
 mod engine;
@@ -34,8 +36,10 @@ mod fp_tests;
 mod qfp_tests;
 #[cfg(test)]
 mod qfp_provenance_tests;
+#[cfg(test)]
+mod adjacency_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE\n  rattle-this inspect-qfp ios-xe-ipv4-qfp-prefix-exact CAPTURE\n  rattle-this correlate-qfp BEFORE_METADATA BEFORE_CAPTURE AFTER_METADATA AFTER_CAPTURE";
+const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE\n  rattle-this inspect-qfp ios-xe-ipv4-qfp-prefix-exact CAPTURE\n  rattle-this correlate-qfp BEFORE_METADATA BEFORE_CAPTURE AFTER_METADATA AFTER_CAPTURE\n  rattle-this correlate-adjacency ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE";
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -113,6 +117,16 @@ fn run(args: &[String]) -> Result<String, String> {
                 &read_input(before_capture)?,
                 &read_input(after_metadata)?,
                 &read_input(after_capture)?,
+            )
+        }
+        [command, esp_source, esp_capture, qfp_source, qfp_capture]
+            if command == "correlate-adjacency" =>
+        {
+            adjacency::correlate(
+                &read_input(esp_source)?,
+                &read_input(esp_capture)?,
+                &read_input(qfp_source)?,
+                &read_input(qfp_capture)?,
             )
         }
         [command, profile, metadata, capture] if command == "seal-rib" => {

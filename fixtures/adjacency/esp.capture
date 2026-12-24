@@ -1,0 +1,14 @@
+branch-adj#show platform software adjacency fp active index 0x0031
+Number of adjacency objects: 4
+Adjacency id: 0x31 (49)
+Interface: GigabitEthernet0/0/1, IF index: 17, Link Type: MCP_LINK_IP
+Encap: 02:0:0:0:0:11:02:0:0:0:0:22:08:0
+Encap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500
+Flags: no-l3-inject
+Incomplete behavior type: None
+Fixup: unknown
+Fixup_Flags_2: unknown
+Nexthop addr: 192.0.2.40
+IP FRR MCP_ADJ_IPFRR_NONE 0
+aom id: 0, HW handle: 0x00Af (created)
+branch-adj#
