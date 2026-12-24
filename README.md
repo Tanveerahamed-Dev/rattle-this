@@ -31,6 +31,7 @@ bash scripts/bootstrap-rattle.sh
 bash scripts/smoke.sh
 bash scripts/smoke-reconciliation.sh
 bash scripts/smoke-rib.sh
+bash scripts/smoke-rib-receipt.sh
 ```
 
 Fixture tests check expected outcomes for specific inputs. A formal proof checks a stated property under its assumptions. Rattle checks proof obligations over its intermediate representation and relies on a trusted front end. A build using `--unproved` skips those obligations. [Rattle verification model](https://github.com/anthropics/rattle#overview) · [Unproved builds](https://github.com/anthropics/rattle/tree/main/rattle#building-without-proofs)

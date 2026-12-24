@@ -25,3 +25,36 @@ coverage partial
 Line numbers are one-based. `LINE` identifies the physical path or withheld line, and `PREFIX_LINE` identifies the line that supplied the path's prefix and code. A dash represents an unavailable field. The byte count and digest identify the exact capture, including its line endings. Keep the input with the report to inspect withheld evidence. The digest establishes byte identity.
 
 Coverage is always partial, even if every visible row parsed or the displayed table has no route rows. The report describes RIB observations. Device compatibility and capture completeness require independent evidence. Forwarding evaluation continues to use its normalized snapshot inputs.
+
+## Seal and reopen an inspection
+
+Use `seal-rib` to bind operator-supplied source claims, the saved capture and its inspection report. This example uses the repository's synthetic files.
+
+```sh
+./bazel-bin/rattle_this seal-rib ios-xe-ipv4-default \
+    fixtures/rib/branch-ios-xe.source fixtures/rib/branch-ios-xe.txt > receipt.tsv
+sha256sum receipt.tsv
+```
+
+Source metadata contains these seven ASCII records in order with single spaces. LF and CRLF are accepted. The last record may end at EOF. Identifiers are 1–64 characters drawn from letters, digits, `_`, `.`, and `-`. Reserve the single dash for unavailable release and observation time claims. A supplied time uses Gregorian UTC in the exact form `YYYY-MM-DDThh:mm:ssZ`, with year 0001–9999 and seconds 00–59.
+
+```text
+rattle-rib-source 1
+acquisition ID
+issuer ID
+device ID
+realm ID
+release ID_OR_DASH
+observed-at UTC_OR_DASH
+```
+
+The canonical receipt uses tabs and LF, with a final newline. Its first rows identify the receipt and reader versions and the `operator-supplied` tier. The six claims follow in metadata order. The scope is IPv4, default table, RIB. The `metadata`, `capture`, and `report` rows give the exact byte count and SHA-256 of each input or report. Coverage is `partial`. These fields record the operator's claims. Device identity, acquisition time, and issuer authority require separate evidence.
+
+Retain the receipt hash with your trusted records. When reopening, pass that separately retained 64-character lowercase SHA-256 as `TRUSTED_SHA256`.
+
+```sh
+./bazel-bin/rattle_this reopen-rib "$TRUSTED_SHA256" receipt.tsv \
+    fixtures/rib/branch-ios-xe.source fixtures/rib/branch-ios-xe.txt > report.tsv
+```
+
+Reopening verifies the receipt bytes against that digest, reruns the inspection with the supplied inputs, and requires an exact canonical receipt match. A successful reopen emits the original `inspect-rib` report bytes. A binding mismatch, invalid source record, or inspection error exits with status 2 and emits no report. Preserve the original files, including their line endings.

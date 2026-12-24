@@ -1,0 +1,173 @@
+use std::fmt::Write;
+
+use super::ingest::{decimal, identifier};
+use super::{digest, rib};
+
+struct Claims<'a> {
+    acquisition: &'a str,
+    issuer: &'a str,
+    device: &'a str,
+    realm: &'a str,
+    release: &'a str,
+    observed_at: &'a str,
+}
+
+struct InspectionReceipt {
+    receipt: String,
+    report: String,
+}
+
+pub struct TrustedReceipt<'a> {
+    text: &'a str,
+}
+
+impl<'a> TrustedReceipt<'a> {
+    pub fn check(trusted_sha256: &str, text: &'a str) -> Result<TrustedReceipt<'a>, String> {
+        if trusted_sha256.len() != 64
+            || trusted_sha256
+                .as_bytes()
+                .iter()
+                .any(|byte| !matches!(*byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(String::from(
+                "trusted RIB receipt digest must be 64 lowercase hex characters",
+            ));
+        }
+        if digest::sha256(text.as_bytes()) != trusted_sha256 {
+            return Err(String::from("trusted RIB receipt digest mismatch"));
+        }
+        Ok(TrustedReceipt { text })
+    }
+
+    pub fn reopen(&self, metadata: &str, capture: &str) -> Result<String, String> {
+        let replay = bind(metadata, capture)?;
+        if self.text != replay.receipt {
+            return Err(String::from(
+                "RIB receipt does not match the canonical inspection",
+            ));
+        }
+        Ok(replay.report)
+    }
+}
+
+pub fn seal(metadata: &str, capture: &str) -> Result<String, String> {
+    Ok(bind(metadata, capture)?.receipt)
+}
+
+fn bind(metadata: &str, capture: &str) -> Result<InspectionReceipt, String> {
+    let claims = parse_metadata(metadata)?;
+    let report = rib::inspect(capture)?;
+    let mut receipt = format!(
+        "rattle-rib-receipt\t1\nreader\t{}\t1\ntier\toperator-supplied\n",
+        rib::PROFILE
+    );
+    for (name, value) in [
+        ("acquisition", claims.acquisition),
+        ("issuer", claims.issuer),
+        ("device", claims.device),
+        ("realm", claims.realm),
+        ("release", claims.release),
+        ("observed-at", claims.observed_at),
+    ] {
+        let _ = writeln!(receipt, "{}\t{}", name, value);
+    }
+    receipt.push_str("scope\tipv4\tdefault\trib\n");
+    for (name, text) in [
+        ("metadata", metadata),
+        ("capture", capture),
+        ("report", report.as_str()),
+    ] {
+        let _ = writeln!(
+            receipt,
+            "{}\t{}\t{}",
+            name,
+            text.len(),
+            digest::sha256(text.as_bytes())
+        );
+    }
+    receipt.push_str("coverage\tpartial\n");
+    Ok(InspectionReceipt { receipt, report })
+}
+
+fn parse_metadata(text: &str) -> Result<Claims<'_>, String> {
+    if !text.is_ascii() {
+        return Err(String::from("RIB source metadata must be ASCII"));
+    }
+    let mut lines = text.lines();
+    if lines.next() != Some("rattle-rib-source 1") {
+        return Err(String::from("expected rattle-rib-source 1"));
+    }
+    let acquisition = claim_id(record(lines.next(), "acquisition")?, "acquisition")?;
+    let issuer = claim_id(record(lines.next(), "issuer")?, "issuer")?;
+    let device = claim_id(record(lines.next(), "device")?, "device")?;
+    let realm = claim_id(record(lines.next(), "realm")?, "realm")?;
+    let release = record(lines.next(), "release")?;
+    if release != "-" {
+        claim_id(release, "release")?;
+    }
+    let observed_at = record(lines.next(), "observed-at")?;
+    if observed_at != "-" && !utc_timestamp(observed_at) {
+        return Err(String::from("invalid RIB source observed-at timestamp"));
+    }
+    if lines.next().is_some() {
+        return Err(String::from(
+            "unexpected records after RIB source observed-at",
+        ));
+    }
+    Ok(Claims {
+        acquisition,
+        issuer,
+        device,
+        realm,
+        release,
+        observed_at,
+    })
+}
+
+fn record<'a>(line: Option<&'a str>, expected: &str) -> Result<&'a str, String> {
+    match line.and_then(|text| text.split_once(' ')) {
+        Some((key, value)) if key == expected => Ok(value),
+        _ => Err(format!("expected RIB source {} record", expected)),
+    }
+}
+
+fn claim_id<'a>(text: &'a str, field: &str) -> Result<&'a str, String> {
+    if text == "-" || identifier(text).is_err() {
+        return Err(format!("invalid RIB source {} identifier", field));
+    }
+    Ok(text)
+}
+
+fn utc_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return false;
+    }
+    let year = decimal(&text[..4], 9999).unwrap_or(0);
+    if year == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match decimal(&text[5..7], 12) {
+        Some(1 | 3 | 5 | 7 | 8 | 10 | 12) => 31,
+        Some(4 | 6 | 9 | 11) => 30,
+        Some(2) if leap => 29,
+        Some(2) => 28,
+        _ => return false,
+    };
+    match decimal(&text[8..10], days) {
+        Some(1..=31) => {
+            decimal(&text[11..13], 23).is_some()
+                && decimal(&text[14..16], 59).is_some()
+                && decimal(&text[17..19], 59).is_some()
+        }
+        _ => false,
+    }
+}
