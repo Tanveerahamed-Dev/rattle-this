@@ -71,3 +71,25 @@ fn physical_capture_identity_preserves_line_endings() {
     assert!(empty.ends_with("coverage\tpartial\n"));
     assert!(rib::inspect(&format!("{}é\n", TABLE)).is_err());
 }
+
+#[test]
+fn terminal_prompt_requires_a_valid_physical_line() {
+    assert!(rib::inspect(&format!("{}R#\r", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}R#\u{c}", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}R#\r\n", TABLE)).is_ok());
+    assert!(rib::inspect(&format!("{}R#", TABLE)).is_ok());
+}
+
+#[test]
+fn static_next_hops_and_direct_interfaces_can_continue_each_other() {
+    let capture = format!(
+        "{}S 198.51.100.0/24 is directly connected, Vlan18\n  [1/0] via 192.0.2.17\nS* 0.0.0.0/0 [1/0] via 192.0.2.23\n  is directly connected, Vlan21\n",
+        TABLE
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("route\t3\t3\tS\t198.51.100.0/24\t-\t-\t-\tVlan18\n"));
+    assert!(report.contains("route\t4\t3\tS\t198.51.100.0/24\t1\t0\t192.0.2.17\t-\n"));
+    assert!(report.contains("route\t5\t5\tS*\t0.0.0.0/0\t1\t0\t192.0.2.23\t-\n"));
+    assert!(report.contains("route\t6\t5\tS*\t0.0.0.0/0\t-\t-\t-\tVlan21\n"));
+    assert!(!report.contains("withheld\t"));
+}

@@ -80,6 +80,9 @@ pub fn inspect(text: &str) -> Result<String, String> {
         };
         if let Some(command) = command {
             if command.is_empty() && matches!(phase, Phase::Table) {
+                if !physical_text(raw) {
+                    return Err(at(line, "invalid physical terminal prompt"));
+                }
                 finish_context(&mut report, &mut context);
                 phase = Phase::End;
                 continue;
@@ -237,9 +240,15 @@ fn read_record<'a>(
     indented: bool,
     line: usize,
 ) {
-    if indented && words[0].starts_with('[') {
+    let direct_continuation = matches!(words, ["is", "directly", ..]);
+    if indented && (direct_continuation || words[0].starts_with('[')) {
         if let Some(current) = context {
-            if let Some(path) = via_path(words) {
+            let path = if direct_continuation && matches!(current.origin.code, "S" | "S*") {
+                connected_path(words)
+            } else {
+                via_path(words)
+            };
+            if let Some(path) = path {
                 add_path(report, line, current.origin, path);
                 current.has_path = true;
                 return;
@@ -282,41 +291,39 @@ fn read_record<'a>(
         code,
         prefix: destination,
     };
-    let direct = matches!(code, "C" | "L" | "S" | "S*");
-    match tail {
-        ["is", "directly", "connected,", interface] if direct && interface_name(interface) => {
-            add_path(
-                report,
-                line,
+    let allows_continuation = !matches!(code, "C" | "L");
+    let path = match code {
+        "C" | "L" => connected_path(tail),
+        "S" | "S*" => connected_path(tail).or_else(|| via_path(tail)),
+        _ => via_path(tail),
+    };
+    if let Some(path) = path {
+        add_path(report, line, origin, path);
+        if allows_continuation {
+            *context = Some(Context {
                 origin,
-                Path {
-                    distance: "-",
-                    metric: "-",
-                    next_hop: "-",
-                    interface,
-                },
-            );
-            return;
+                has_path: true,
+            });
         }
-        _ => {}
-    }
-    if matches!(code, "C" | "L") {
-        withhold(report, line, "unsupported-path");
-        return;
-    }
-    if tail.is_empty() {
+    } else if allows_continuation && tail.is_empty() {
         *context = Some(Context {
             origin,
             has_path: false,
         });
-    } else if let Some(path) = via_path(tail) {
-        add_path(report, line, origin, path);
-        *context = Some(Context {
-            origin,
-            has_path: true,
-        });
     } else {
         withhold(report, line, "unsupported-path");
+    }
+}
+
+fn connected_path<'a>(words: &[&'a str]) -> Option<Path<'a>> {
+    match words {
+        ["is", "directly", "connected,", interface] if interface_name(interface) => Some(Path {
+            distance: "-",
+            metric: "-",
+            next_hop: "-",
+            interface,
+        }),
+        _ => None,
     }
 }
 
