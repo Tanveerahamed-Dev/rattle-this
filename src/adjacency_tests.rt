@@ -1,0 +1,122 @@
+use super::adjacency::correlate;
+use super::digest;
+
+const ESP: &str = "edge#show platform software adjacency fp active index 0x0023\nNumber of adjacency objects: 2\nAdjacency id: 0x23 (35)\nInterface: Vlan_A/1, IF index: 6, Link Type: MCP_LINK_IP\nEncap: 02:0:0:0:0:11:02:0:0:0:0:22:08:0\nEncap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500\nNexthop addr: 192.0.2.40\naom id: 7, HW handle: 0x00aF (created)\n";
+const SAME_ENCAP: &str = "02 00 00 00 00 11 02 00 00 00 00 22 08 00";
+const OTHER_ENCAP: &str = "02 00 00 00 00 12 02 00 00 00 00 22 08 00";
+const EARLY: &str = "2024-02-29T11:00:00Z";
+const LATER: &str = "2024-02-29T11:00:01Z";
+
+fn capture(handle: &str, interface: &str, next_hop: &str, mtu: &str, encap: &str) -> String {
+    format!(
+        "edge# show platform hardware qfp active feature cef-mpls adjacency handle {}\nAdj  Type: : IPV4\tAdjacency\nEncap Len:: 14\nL3 MTU: : {}\nOutput UIDB: :\nInterface Name: {}\nEncap: : {}\nNext Hop Address: : {}\nCM  HW\tPtr:: 0\nedge#",
+        handle, mtu, interface, encap, next_hop,
+    )
+}
+
+fn source(
+    plane: &str,
+    set: &str,
+    acquisition: &str,
+    start: &str,
+    end: &str,
+    capture: &str,
+) -> String {
+    format!(
+        "rattle-adjacency-source 1\nplane {}\nobservation-set {}\nacquisition {}\nissuer lab-issuer\ndevice lab-device\nrealm lab-net\nrelease lab-xe\ninstance active-0\nrouting-context global\nstart {}\nend {}\ncapture-sha256 {}\n",
+        plane,
+        set,
+        acquisition,
+        start,
+        end,
+        digest::sha256(capture.as_bytes()),
+    )
+}
+
+fn pair(qfp: &str) -> Result<String, String> {
+    let left = source("esp", "set-1", "esp-1", EARLY, EARLY, ESP);
+    let right = source("qfp", "set-1", "qfp-2", LATER, LATER, qfp);
+    correlate(&left, ESP, &right, qfp)
+}
+
+#[test]
+fn adjacency_joins_numeric_handle_and_keeps_four_accurate_fields() {
+    let qfp = capture("0xAF", "Vlan_A/1", "192.0.2.41", "1500", SAME_ENCAP);
+    let report = pair(&qfp).unwrap();
+    assert!(report.starts_with("rattle-adjacency-correlation\t1\nreader\tios-xe-ipv4-esp-qfp-handle\t1\ntier\toperator-supplied\nobservation-set\tset-1\n"));
+    assert!(report.contains("esp-index\t1\t0x0023\t3\t0x23\t35\nesp-handle\t8\t7\t0x00aF\tcreated\nqfp-query\t1\t0xAF\njoin\thardware-handle\n"));
+    assert!(
+        report.contains("esp-interface\t4\tVlan_A/1\t6\nqfp-interface\t6\tVlan_A/1\t5\tunknown\n")
+    );
+    assert!(report.contains("esp-next-hop\t7\t192.0.2.40\nqfp-next-hop\t8\t192.0.2.41\n"));
+    assert!(report.contains(
+        "esp-encap\t5\t0200000000110200000000220800\nqfp-encap\t7\t0200000000110200000000220800\n"
+    ));
+    assert!(report.ends_with("interface\tsame\nnext-hop\tdifferent\nmtu\tsame\nencapsulation\tsame\nforwarding\tunknown\ncoverage\tpartial\n"));
+}
+
+#[test]
+fn adjacency_comparisons_do_not_depend_on_each_other() {
+    let qfp = capture("0x000000af", "vlan_A/1", "192.0.2.40", "1514", OTHER_ENCAP);
+    let report = pair(&qfp).unwrap();
+    assert!(report.ends_with("interface\tdifferent\nnext-hop\tsame\nmtu\tdifferent\nencapsulation\tdifferent\nforwarding\tunknown\ncoverage\tpartial\n"));
+    let other_handle = capture("0xAE", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP);
+    assert!(pair(&other_handle).is_err());
+}
+
+#[test]
+fn adjacency_accepts_horizontal_padding_inside_body_labels() {
+    let esp = "edge#show platform software adjacency fp active index 35\nNumber\t of adjacency objects\t:\t2\nAdjacency\tid : 0x23 (35)\nInterface: Vlan_A/1, IF\tindex : 6, Link Type: MCP_LINK_IP\nEncap: 02:0:0:0:0:11:02:0:0:0:0:22:08:0\nEncap\tLength : 14, Encap\tType: MCP_ET_ARPA, MTU: 1500\nFlags : no-l3-inject\nIncomplete behavior\t type: None\nNexthop\taddr: 192.0.2.40\nIP\t FRR MCP_ADJ_IPFRR_NONE\t 0\naom\tid : 7, HW\thandle\t: 0x00aF (created)\n";
+    let qfp = capture("0xAF", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP);
+    let left = source("esp", "set-1", "esp-1", EARLY, EARLY, esp);
+    let right = source("qfp", "set-1", "qfp-2", LATER, LATER, &qfp);
+    let report = correlate(&left, esp, &right, &qfp).unwrap();
+    assert!(report.contains("esp-index\t1\t35\t3\t0x23\t35\nesp-handle\t11\t7\t0x00aF\tcreated\n"));
+    assert!(report.ends_with("interface\tsame\nnext-hop\tsame\nmtu\tsame\nencapsulation\tsame\nforwarding\tunknown\ncoverage\tpartial\n"));
+}
+
+#[test]
+fn adjacency_requires_role_set_digest_and_strict_order() {
+    let qfp = capture("0xAF", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP);
+    let left = source("esp", "set-1", "esp-1", EARLY, EARLY, ESP);
+    for right in [
+        source("esp", "set-1", "qfp-2", LATER, LATER, &qfp),
+        source("qfp", "set-2", "qfp-2", LATER, LATER, &qfp),
+        source("qfp", "set-1", "esp-1", LATER, LATER, &qfp),
+        source("qfp", "set-1", "qfp-2", EARLY, LATER, &qfp),
+        source("qfp", "set-1", "qfp-2", LATER, EARLY, &qfp),
+        source("qfp", "set-1", "qfp-2", LATER, LATER, ESP),
+        source("qfp", "UNKNOWN", "qfp-2", LATER, LATER, &qfp),
+    ] {
+        assert!(correlate(&left, ESP, &right, &qfp).is_err());
+    }
+}
+
+#[test]
+fn adjacency_rejects_mixed_responses_and_unusable_fields() {
+    for qfp in [
+        capture("0XAF", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP),
+        capture("0x0", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP),
+        capture("0xAF", "unknown", "192.0.2.40", "1500", SAME_ENCAP),
+        capture("0xAF", "Vlan_A/1", "192.0.2.040", "1500", SAME_ENCAP),
+        capture("0xAF", "Vlan_A/1", "192.0.2.40", "01500", SAME_ENCAP),
+        capture(
+            "0xAF",
+            "Vlan_A/1",
+            "192.0.2.40",
+            "1500",
+            "02 00 00 00 00 11 02 00 00 00 00 22 81 00",
+        ),
+        format!(
+            "{}\n{}",
+            capture("0xAF", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP),
+            ESP
+        ),
+        format!(
+            "{}\r",
+            capture("0xAF", "Vlan_A/1", "192.0.2.40", "1500", SAME_ENCAP)
+        ),
+    ] {
+        assert!(pair(&qfp).is_err());
+    }
+}

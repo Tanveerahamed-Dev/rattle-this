@@ -212,7 +212,7 @@ fn parse_handle(line: usize, text: &str) -> Option<Handle<'_>> {
     })
 }
 
-fn unsigned(text: &str, radix: u64) -> Option<u64> {
+pub(crate) fn unsigned(text: &str, radix: u64) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
