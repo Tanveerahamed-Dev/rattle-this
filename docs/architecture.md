@@ -53,3 +53,14 @@ The decision covers the supplied target list. Use the branch reasons and evidenc
 | Validation | Synthetic deterministic replay with expected outcomes | Device comparisons and application proofs with stated assumptions |
 
 The [record format](records.md) defines the input boundary and how a snapshot declares the evidence it covers.
+
+## Path to commercial qualification
+
+Each capability needs observable acceptance on the intended user path and independently derived reference outcomes. Advance the model in this order so downstream decisions can reuse the same evidence.
+
+1. **Snapshot integrity and identity.** Bind replay to captured bytes and normalization versions. Establish which observations support endpoint identity, attachment, and completeness across revisions. Ambiguous identity and admission failures must remain visible to the evaluator.
+2. **Packet and service behavior.** Extend the path model through routed and switched forwarding, policy transformations, service handling, and return traffic. Compare results against independent device observations that cover ordinary and adverse cases. Keep unknowns where evidence or model coverage runs out.
+3. **Change and reconciliation.** Keep baseline, proposed, and observed state separately replayable. Evaluate scoped expectations and adverse effects at each change checkpoint. Require evidence of recovery before closing a failed change.
+4. **Operation and delivery.** Qualify capture readers and extensions, publication and recovery, supported deployment paths, and realistic workload limits. Exercise interruptions and retries through the actual package. Record the operating envelope and evidence behind release decisions.
+
+Use the [engineering workflow](engineering.md) to freeze each scope, preserve failures, and correct gaps in the product, specification, or verifier.
