@@ -108,6 +108,54 @@ fn controls_cannot_hide_a_prompt_from_framing_checks() {
 }
 
 #[test]
+fn framing_detection_filters_before_trimming_edge_padding() {
+    for prompt in [
+        "\0 R#",
+        "\0\tR>",
+        " \0\tR#\t\r\n",
+        " R\u{c}1>\n",
+        "R#\t\u{7f} \r\n",
+        "R>\r\r\n",
+        "R>\r",
+    ] {
+        let error = rib::inspect(&format!("{}{}", TABLE, prompt)).unwrap_err();
+        assert_eq!(error, "line 3: invalid physical capture framing");
+    }
+    for prompt in [" \tR#", "\tR> \r\n", " R#\t\n \t\r\n"] {
+        assert!(rib::inspect(&format!("{}{}", TABLE, prompt)).is_ok());
+    }
+    assert!(rib::inspect(&format!("{}R#\n \u{c}\t\n", TABLE)).is_err());
+}
+
+#[test]
+fn damaged_control_records_cannot_hide_scope_or_change_phase() {
+    assert_eq!(
+        rib::inspect(&format!("sh\0ow ip route\n{}", TABLE)).unwrap_err(),
+        "line 1: invalid physical capture framing",
+    );
+    for record in [
+        "Routing\0 Table: blue",
+        "IP Route Table for\u{8} VRF blue",
+        "IP rout\u{7f}ing table name is blue",
+        "Routing en\0try for 192.0.2.0/24",
+        "R>sho\0w ip route vrf blue | include --More--",
+        "\0 % Invalid input detected",
+        "Am\0biguous command",
+        "Cod\0es: S - static",
+        "Gatew\0ay of last resort is not set",
+    ] {
+        let error = rib::inspect(&format!("{}{}\n", TABLE, record)).unwrap_err();
+        assert_eq!(error, "line 3: invalid physical capture framing");
+    }
+    let capture = format!(
+        "{}   % - routing code\u{c}\nGateway of last resort is not set\nR#\n",
+        LEGEND
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("withheld\t2\tinvalid-physical-line\n"));
+}
+
+#[test]
 fn malformed_route_and_pager_records_remain_withheld() {
     let capture = format!(
         "{}S 203.0.113.0/24 [1/0] via 192.0.2.2\u{c}#note\n--More--\u{8}>\nC 198.51.100.0/24 is directly connected, Vlan3\nR#\n",

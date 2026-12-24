@@ -13,6 +13,22 @@ enum Phase {
     End,
 }
 
+enum Framing<'a> {
+    Command(&'a str),
+    Scope,
+    DeviceError,
+    Legend(&'a str),
+    Gateway(&'a str),
+}
+
+enum CaptureLine<'a> {
+    Blank,
+    Framing(Framing<'a>),
+    Body { text: &'a str, indented: bool },
+    Pager,
+    Damaged,
+}
+
 #[derive(Clone, Copy)]
 struct RoutePrefix<'a> {
     line: usize,
@@ -51,87 +67,63 @@ pub fn inspect(text: &str) -> Result<String, String> {
         if line > MAX_LINES || raw.len() > MAX_LINE_BYTES {
             return Err(at(line, "capture exceeds physical record limit"));
         }
-        let trimmed = raw.trim_ascii();
-        let physical = physical_text(raw);
-        if trimmed.starts_with("Routing Table:")
-            || trimmed.starts_with("IP Route Table for VRF")
-            || trimmed.starts_with("IP routing table name is")
-        {
-            return Err(at(line, "routing scope outside the default IPv4 profile"));
-        }
-        if (trimmed.starts_with('%')
-            && !(matches!(phase, Phase::Legend) && trimmed.starts_with("% - ")))
-            || trimmed.starts_with("Invalid input detected")
-            || trimmed.starts_with("Ambiguous command")
-            || trimmed.starts_with("Incomplete command")
-        {
-            return Err(at(line, "device reported a command error"));
-        }
-        if matches!(phase, Phase::End) && !trimmed.is_empty() {
+        let record = classify_line(raw, matches!(phase, Phase::Legend))
+            .map_err(|reason| at(line, reason))?;
+        if matches!(phase, Phase::End) {
+            if matches!(record, CaptureLine::Blank) {
+                continue;
+            }
             return Err(at(line, "unexpected content after terminal prompt"));
         }
-        let command = match prompt_command(trimmed, physical).map_err(|reason| at(line, reason))? {
-            Some(command) => Some(command),
-            None if trimmed.starts_with("show ip route")
-                || trimmed.starts_with("Routing entry for ") =>
-            {
-                Some(trimmed)
+        match record {
+            CaptureLine::Framing(Framing::Scope) => {
+                return Err(at(line, "routing scope outside the default IPv4 profile"));
             }
-            None => None,
-        };
-        if let Some(command) = command {
-            if command.is_empty() && matches!(phase, Phase::Table) {
+            CaptureLine::Framing(Framing::DeviceError) => {
+                return Err(at(line, "device reported a command error"));
+            }
+            CaptureLine::Framing(Framing::Command(command)) => {
+                if command.is_empty() && matches!(phase, Phase::Table) {
+                    finish_context(&mut report, &mut context);
+                    phase = Phase::End;
+                } else if command == "show ip route" && !echo && matches!(phase, Phase::Start) {
+                    echo = true;
+                } else {
+                    return Err(at(line, "expected a single unfiltered show ip route capture"));
+                }
+            }
+            CaptureLine::Framing(Framing::Legend(legend)) => {
+                let words: Vec<&str> = legend.split_ascii_whitespace().collect();
+                if !matches!(phase, Phase::Start) || !legend_entry(&words) {
+                    return Err(at(line, "invalid or repeated route code legend"));
+                }
+                phase = Phase::Legend;
+            }
+            CaptureLine::Framing(Framing::Gateway(banner)) => {
+                if !matches!(phase, Phase::Legend) || !gateway_banner(banner) {
+                    return Err(at(line, "invalid or repeated gateway banner"));
+                }
+                phase = Phase::Table;
+            }
+            CaptureLine::Blank => finish_context(&mut report, &mut context),
+            CaptureLine::Pager => {
                 finish_context(&mut report, &mut context);
-                phase = Phase::End;
-                continue;
+                withhold(&mut report, line, "pagination");
             }
-            if command == "show ip route" && !echo && matches!(phase, Phase::Start) && physical {
-                echo = true;
-                continue;
+            CaptureLine::Damaged => {
+                finish_context(&mut report, &mut context);
+                withhold(&mut report, line, "invalid-physical-line");
             }
-            return Err(at(
-                line,
-                "expected a single unfiltered show ip route capture",
-            ));
-        }
-        if let Some(legend) = trimmed.strip_prefix("Codes:") {
-            let words: Vec<&str> = legend.split_ascii_whitespace().collect();
-            if !matches!(phase, Phase::Start) || !legend_entry(&words) || !physical {
-                return Err(at(line, "invalid or repeated route code legend"));
+            CaptureLine::Body { text, indented } => {
+                let words: Vec<&str> = text.split_ascii_whitespace().collect();
+                match phase {
+                    Phase::Start => return Err(at(line, "expected route code legend")),
+                    Phase::Legend if indented && legend_entry(&words) => {}
+                    Phase::Legend => withhold(&mut report, line, "unexpected-before-banner"),
+                    Phase::Table => read_record(&mut report, &mut context, &words, indented, line),
+                    Phase::End => {}
+                }
             }
-            phase = Phase::Legend;
-            continue;
-        }
-        if trimmed.starts_with("Gateway of last resort") {
-            if !matches!(phase, Phase::Legend) || !gateway_banner(trimmed) || !physical {
-                return Err(at(line, "invalid or repeated gateway banner"));
-            }
-            phase = Phase::Table;
-            continue;
-        }
-        if raw.contains("--More--") {
-            finish_context(&mut report, &mut context);
-            withhold(&mut report, line, "pagination");
-            continue;
-        }
-        if !physical {
-            finish_context(&mut report, &mut context);
-            withhold(&mut report, line, "invalid-physical-line");
-            continue;
-        }
-        if trimmed.is_empty() {
-            finish_context(&mut report, &mut context);
-            continue;
-        }
-
-        let words: Vec<&str> = trimmed.split_ascii_whitespace().collect();
-        let indented = raw.starts_with(' ') || raw.starts_with('\t');
-        match phase {
-            Phase::Start => return Err(at(line, "expected route code legend")),
-            Phase::Legend if indented && legend_entry(&words) => {}
-            Phase::Legend => withhold(&mut report, line, "unexpected-before-banner"),
-            Phase::Table => read_record(&mut report, &mut context, &words, indented, line),
-            Phase::End => {}
         }
     }
     if !matches!(phase, Phase::Table | Phase::End) {
@@ -148,39 +140,79 @@ fn at(line: usize, reason: &str) -> String {
     format!("line {}: {}", line, reason)
 }
 
-fn physical_text(raw: &str) -> bool {
-    raw.as_bytes().iter().all(|byte| physical_byte(*byte))
+fn classify_line(raw: &str, in_legend: bool) -> Result<CaptureLine<'_>, &'static str> {
+    let pager = raw.contains("--More--");
+    if raw.as_bytes().iter().all(|byte| physical_byte(*byte)) {
+        let text = raw.trim_ascii();
+        if text.is_empty() {
+            return Ok(CaptureLine::Blank);
+        }
+        if let Some(framing) = recognize_framing(text, in_legend) {
+            return Ok(CaptureLine::Framing(framing));
+        }
+        if pager {
+            return Ok(CaptureLine::Pager);
+        }
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        return Ok(CaptureLine::Body { text, indented });
+    }
+
+    // A diagnostic projection can reject damaged framing, but cannot supply a frame.
+    let mut diagnostic = String::new();
+    for &byte in raw.as_bytes() {
+        if physical_byte(byte) {
+            diagnostic.push(byte as char);
+        }
+    }
+    if recognize_framing(diagnostic.trim_ascii(), in_legend).is_some() {
+        return Err("invalid physical capture framing");
+    }
+    Ok(if pager { CaptureLine::Pager } else { CaptureLine::Damaged })
 }
 
 fn physical_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b' '..=b'~')
 }
 
-fn prompt_command(text: &str, physical: bool) -> Result<Option<&str>, &'static str> {
+fn recognize_framing(text: &str, in_legend: bool) -> Option<Framing<'_>> {
+    if text.starts_with("Routing Table:")
+        || text.starts_with("IP Route Table for VRF")
+        || text.starts_with("IP routing table name is")
+    {
+        return Some(Framing::Scope);
+    }
+    if (text.starts_with('%') && !(in_legend && text.starts_with("% - ")))
+        || text.starts_with("Invalid input detected")
+        || text.starts_with("Ambiguous command")
+        || text.starts_with("Incomplete command")
+    {
+        return Some(Framing::DeviceError);
+    }
+    if let Some(command) = prompt_command(text) {
+        return Some(Framing::Command(command));
+    }
+    if text.starts_with("show ip route") || text.starts_with("Routing entry for ") {
+        return Some(Framing::Command(text));
+    }
+    if let Some(legend) = text.strip_prefix("Codes:") {
+        return Some(Framing::Legend(legend));
+    }
+    if text.starts_with("Gateway of last resort") {
+        return Some(Framing::Gateway(text));
+    }
+    None
+}
+
+fn prompt_command(text: &str) -> Option<&str> {
     let parts = match text.split_once('#') {
         Some((prefix, tail)) if !prefix.contains('>') => Some((prefix, tail)),
         _ => text.split_once('>'),
     };
-    let Some((prefix, tail)) = parts else {
-        return Ok(None);
-    };
-    if !physical {
-        // Recognize a damaged prompt without admitting its bytes as command framing.
-        let mut significant = Vec::new();
-        for &byte in prefix.as_bytes() {
-            if physical_byte(byte) {
-                significant.push(byte);
-            }
-        }
-        if prompt_hostname(&significant) {
-            return Err("invalid physical terminal prompt");
-        }
-        return Ok(None);
-    }
+    let (prefix, tail) = parts?;
     if prompt_hostname(prefix.as_bytes()) {
-        return Ok(Some(tail.trim_ascii()));
+        return Some(tail.trim_ascii());
     }
-    Ok(None)
+    None
 }
 
 fn prompt_hostname(bytes: &[u8]) -> bool {
