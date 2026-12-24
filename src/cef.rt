@@ -53,15 +53,18 @@ pub fn inspect(text: &str) -> Result<String, String> {
             return Err(at(line, "unexpected content after terminal prompt"));
         }
         match record {
-            CaptureLine::Framing(Framing::Command("show ip cef"))
-                if matches!(phase, Phase::Start) =>
-            {
+            CaptureLine::Framing(Framing::Command {
+                text: "show ip cef",
+                ..
+            }) if matches!(phase, Phase::Start) => {
                 phase = Phase::Echoed;
             }
-            CaptureLine::Framing(Framing::Command("")) if matches!(phase, Phase::Table) => {
+            CaptureLine::Framing(Framing::Command { text: "", .. })
+                if matches!(phase, Phase::Table) =>
+            {
                 phase = Phase::End;
             }
-            CaptureLine::Framing(Framing::Command(_)) => {
+            CaptureLine::Framing(Framing::Command { .. }) => {
                 return Err(at(line, "expected a single unfiltered show ip cef capture"));
             }
             CaptureLine::Framing(Framing::Scope) => {

@@ -87,6 +87,48 @@ fn fp_explicit_other_tables_and_ipv6_arrows_are_scope_errors() {
     }
 }
 
+const DOTTED_ECHO: &str =
+    "192.0.2.1/32->show platform software ip fp active cef detail\nForwarding Table\n";
+
+#[test]
+fn fp_matching_prompt_closes_table_before_following_rows() {
+    let report = fp::inspect(&format!("{}192.0.2.1/32->\r\n\n", DOTTED_ECHO)).unwrap();
+    assert!(report.ends_with("vrf\tunknown\ncoverage\tpartial\n"));
+    assert!(
+        fp::inspect(&format!(
+            "{}192.0.2.1/32->\n198.51.100.0/24 -> OBJ_ADJ_DROP (0), urpf: 3\n",
+            DOTTED_ECHO,
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn fp_matching_prompt_rejects_other_commands_and_damage() {
+    for suffix in [
+        "192.0.2.1/32->ping 192.0.2.1\n",
+        "192.0.2.1/32-\0>\n",
+        "\0 192.0.2.1/32->\n",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", DOTTED_ECHO, suffix)).is_err());
+    }
+}
+
+#[test]
+fn fp_bare_echo_and_different_prefix_keep_ambiguous_rows_withheld() {
+    for (header, row) in [
+        (HEADER, "192.0.2.1/32->malformed\n"),
+        (DOTTED_ECHO, "192.0.2.2/32->malformed\n"),
+    ] {
+        let report = fp::inspect(&format!(
+            "{}{}198.51.100.0/24 -> OBJ_ADJ_DROP (0), urpf: 3\n",
+            header, row
+        ))
+        .unwrap();
+        assert!(report.contains("withheld\t3\tinvalid-or-unsupported-entry\nentry\t4\t"));
+    }
+}
+
 #[test]
 fn esp_scope_and_structural_framing_fail_closed() {
     for invalid in [

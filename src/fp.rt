@@ -41,6 +41,7 @@ struct Observation<'a> {
 pub fn inspect(text: &str) -> Result<String, String> {
     check_capture(text)?;
     let mut phase = Phase::Start;
+    let mut learned_hostname = None;
     let mut pending = None;
     let mut report = format!(
         "rattle-fp\t1\t{}\ncapture\t{}\t{}\nview\tesp-forwarding-manager\nvrf\tunknown\n",
@@ -51,19 +52,26 @@ pub fn inspect(text: &str) -> Result<String, String> {
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
         check_record(line, raw)?;
-        let record = classify_line(raw, Layout::Fp).map_err(|reason| at(line, reason))?;
+        let record = classify_line(raw, Layout::Fp { learned_hostname })
+            .map_err(|reason| at(line, reason))?;
         if matches!(phase, Phase::End) && !matches!(record, CaptureLine::Blank) {
             return Err(at(line, "unexpected content after terminal prompt"));
         }
         match record {
-            CaptureLine::Framing(Framing::Command(COMMAND)) if matches!(phase, Phase::Start) => {
+            CaptureLine::Framing(Framing::Command {
+                text: COMMAND,
+                hostname,
+            }) if matches!(phase, Phase::Start) => {
+                learned_hostname = hostname;
                 phase = Phase::Echoed;
             }
-            CaptureLine::Framing(Framing::Command("")) if matches!(phase, Phase::Table) => {
+            CaptureLine::Framing(Framing::Command { text: "", .. })
+                if matches!(phase, Phase::Table) =>
+            {
                 flush_pending(&mut report, &mut pending);
                 phase = Phase::End;
             }
-            CaptureLine::Framing(Framing::Command(_)) => {
+            CaptureLine::Framing(Framing::Command { .. }) => {
                 return Err(at(
                     line,
                     "expected a single unfiltered ESP detail command echo",
