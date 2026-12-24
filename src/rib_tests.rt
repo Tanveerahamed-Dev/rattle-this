@@ -81,6 +81,45 @@ fn terminal_prompt_requires_a_valid_physical_line() {
 }
 
 #[test]
+fn controls_cannot_hide_a_prompt_from_framing_checks() {
+    for prompt in [
+        "\rR#",
+        "R\r#",
+        "R#\r",
+        "\u{c}R#",
+        "R\u{c}#",
+        "R#\u{c}",
+        "\0R>",
+        "R\0>",
+        "R>\0",
+        "\u{7f}R#",
+        "R\u{7f}#",
+        "R#\u{7f}",
+        "R\u{8}>\n",
+        "R#\u{1b}\n",
+    ] {
+        assert!(rib::inspect(&format!("{}{}", TABLE, prompt)).is_err());
+    }
+    for prompt in ["R#\n", "R>\r\n", " R#\t", "R#"] {
+        assert!(rib::inspect(&format!("{}{}", TABLE, prompt)).is_ok());
+    }
+    assert!(rib::inspect(&format!("R\u{c}#show ip route\n{}", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}R>unexpected#suffix\n", TABLE)).is_err());
+}
+
+#[test]
+fn malformed_route_and_pager_records_remain_withheld() {
+    let capture = format!(
+        "{}S 203.0.113.0/24 [1/0] via 192.0.2.2\u{c}#note\n--More--\u{8}>\nC 198.51.100.0/24 is directly connected, Vlan3\nR#\n",
+        TABLE
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("withheld\t3\tinvalid-physical-line\n"));
+    assert!(report.contains("withheld\t4\tpagination\n"));
+    assert!(report.contains("route\t5\t5\tC\t198.51.100.0/24\t-\t-\t-\tVlan3\n"));
+}
+
+#[test]
 fn static_next_hops_and_direct_interfaces_can_continue_each_other() {
     let capture = format!(
         "{}S 198.51.100.0/24 is directly connected, Vlan18\n  [1/0] via 192.0.2.17\nS* 0.0.0.0/0 [1/0] via 192.0.2.23\n  is directly connected, Vlan21\n",
