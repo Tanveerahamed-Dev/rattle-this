@@ -1,0 +1,205 @@
+use super::ingest::prefix;
+use super::model::MAX_INPUT_BYTES;
+
+const MAX_LINES: usize = 16384;
+const MAX_LINE_BYTES: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Layout {
+    Rib { in_legend: bool },
+    Cef,
+}
+
+pub(crate) enum Framing<'a> {
+    Command(&'a str),
+    Scope,
+    DeviceError,
+    Legend(&'a str),
+    Gateway(&'a str),
+    CefHeader(bool),
+}
+
+pub(crate) enum CaptureLine<'a> {
+    Blank,
+    Framing(Framing<'a>),
+    Body { text: &'a str, indented: bool },
+    Pager,
+    Damaged,
+}
+
+pub(crate) fn at(line: usize, reason: &str) -> String {
+    format!("line {}: {}", line, reason)
+}
+
+pub(crate) fn check_capture(text: &str) -> Result<(), String> {
+    if text.len() > MAX_INPUT_BYTES || !text.is_ascii() {
+        return Err(String::from("capture must be ASCII and at most 1 MiB"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_record(line: usize, raw: &str) -> Result<(), String> {
+    if line > MAX_LINES || raw.len() > MAX_LINE_BYTES {
+        return Err(at(line, "capture exceeds physical record limit"));
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_line(raw: &str, layout: Layout) -> Result<CaptureLine<'_>, &'static str> {
+    let pager = raw.contains("--More--");
+    if raw.as_bytes().iter().all(|byte| physical_byte(*byte)) {
+        let text = raw.trim_ascii();
+        if text.is_empty() {
+            return Ok(CaptureLine::Blank);
+        }
+        if let Some(framing) = recognize_framing(text, layout) {
+            return Ok(CaptureLine::Framing(framing));
+        }
+        if pager {
+            return Ok(CaptureLine::Pager);
+        }
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        return Ok(CaptureLine::Body { text, indented });
+    }
+
+    // A diagnostic projection can reject damaged framing, but cannot supply a frame.
+    let mut diagnostic = String::new();
+    for &byte in raw.as_bytes() {
+        if physical_byte(byte) {
+            diagnostic.push(byte as char);
+        }
+    }
+    if recognize_framing(diagnostic.trim_ascii(), layout).is_some() {
+        return Err("invalid physical capture framing");
+    }
+    Ok(if pager {
+        CaptureLine::Pager
+    } else {
+        CaptureLine::Damaged
+    })
+}
+
+fn physical_byte(byte: u8) -> bool {
+    matches!(byte, b'\t' | b' '..=b'~')
+}
+
+fn recognize_framing(text: &str, layout: Layout) -> Option<Framing<'_>> {
+    if text.starts_with("Routing Table:")
+        || text.starts_with("IP Route Table for VRF")
+        || text.starts_with("IP routing table name is")
+        || (matches!(layout, Layout::Cef) && cef_scope(text))
+    {
+        return Some(Framing::Scope);
+    }
+    let legend = matches!(layout, Layout::Rib { in_legend: true });
+    if (text.starts_with('%') && !(legend && text.starts_with("% - ")))
+        || text.starts_with("Invalid input detected")
+        || text.starts_with("Ambiguous command")
+        || text.starts_with("Incomplete command")
+        || (matches!(layout, Layout::Cef)
+            && (text.starts_with("CEF not running") || text.starts_with("CEF is not running")))
+    {
+        return Some(Framing::DeviceError);
+    }
+    if let Some(command) = prompt_command(text) {
+        return Some(Framing::Command(command));
+    }
+    match layout {
+        Layout::Rib { .. } => rib_framing(text),
+        Layout::Cef => cef_framing(text),
+    }
+}
+
+fn rib_framing(text: &str) -> Option<Framing<'_>> {
+    if text.starts_with("show ip route") || text.starts_with("Routing entry for ") {
+        return Some(Framing::Command(text));
+    }
+    if let Some(legend) = text.strip_prefix("Codes:") {
+        return Some(Framing::Legend(legend));
+    }
+    if text.starts_with("Gateway of last resort") {
+        return Some(Framing::Gateway(text));
+    }
+    None
+}
+
+fn cef_scope(text: &str) -> bool {
+    let first = text.split_ascii_whitespace().next().unwrap_or("");
+    let scope_name = first.split(':').next().unwrap_or("");
+    scope_name.eq_ignore_ascii_case("VRF")
+        || text.starts_with("Forwarding Table")
+        || text.starts_with("IPv4 CEF")
+        || text.starts_with("IPv6 CEF")
+        || text.starts_with("IPv4 routes for table")
+}
+
+fn cef_framing(text: &str) -> Option<Framing<'_>> {
+    let mut words = text.split_ascii_whitespace();
+    let first = words.next()?;
+    if first.eq_ignore_ascii_case("show")
+        || matches!(first, "sh" | "sho")
+        || (first == "do" && words.next() == Some("show"))
+    {
+        return Some(Framing::Command(text));
+    }
+    if first.eq_ignore_ascii_case("Prefix") || first.eq_ignore_ascii_case("Prefix:") {
+        let valid = first == "Prefix"
+            && words.next() == Some("Next")
+            && words.next() == Some("Hop")
+            && words.next() == Some("Interface")
+            && words.next().is_none();
+        return Some(Framing::CefHeader(valid));
+    }
+    if (first.eq_ignore_ascii_case("Next")
+        || first.eq_ignore_ascii_case("Hop")
+        || first.eq_ignore_ascii_case("Interface"))
+        && words.any(|word| word.eq_ignore_ascii_case("Prefix"))
+    {
+        return Some(Framing::CefHeader(false));
+    }
+    None
+}
+
+fn prompt_command(text: &str) -> Option<&str> {
+    let parts = match text.split_once('#') {
+        Some((prefix, tail)) if !prefix.contains('>') => Some((prefix, tail)),
+        _ => text.split_once('>'),
+    };
+    let (prefix, tail) = parts?;
+    if prompt_hostname(prefix.as_bytes()) {
+        return Some(tail.trim_ascii());
+    }
+    None
+}
+
+fn prompt_hostname(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes != b"--More--"
+        && bytes.iter().all(|byte| {
+            matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'_' | b'.' | b'-' | b':' | b'/' | b'(' | b')')
+        })
+}
+
+pub(crate) fn canonical_prefix(text: &str) -> bool {
+    match text.split_once('/') {
+        Some((_, length)) => !(length.len() > 1 && length.starts_with('0')) && prefix(text).is_ok(),
+        None => false,
+    }
+}
+
+pub(crate) fn interface_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && matches!(bytes[0], b'A'..=b'Z' | b'a'..=b'z')
+        && bytes.iter().any(|byte| matches!(*byte, b'0'..=b'9'))
+        && bytes.iter().all(|byte| {
+            matches!(*byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':')
+        })
+}
+
+pub(crate) fn withhold(report: &mut String, line: usize, reason: &str) {
+    report.push_str(&format!("withheld\t{}\t{}\n", line, reason));
+}

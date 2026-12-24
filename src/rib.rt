@@ -1,32 +1,17 @@
 use super::digest;
-use super::ingest::{decimal, ipv4, prefix};
-use super::model::MAX_INPUT_BYTES;
+use super::ingest::{decimal, ipv4};
+use super::ios_capture::{
+    CaptureLine, Framing, Layout, at, canonical_prefix, check_capture, check_record, classify_line,
+    interface_name, withhold,
+};
 
 pub const PROFILE: &str = "ios-xe-ipv4-default";
-const MAX_LINES: usize = 16384;
-const MAX_LINE_BYTES: usize = 4096;
 
 enum Phase {
     Start,
     Legend,
     Table,
     End,
-}
-
-enum Framing<'a> {
-    Command(&'a str),
-    Scope,
-    DeviceError,
-    Legend(&'a str),
-    Gateway(&'a str),
-}
-
-enum CaptureLine<'a> {
-    Blank,
-    Framing(Framing<'a>),
-    Body { text: &'a str, indented: bool },
-    Pager,
-    Damaged,
 }
 
 #[derive(Clone, Copy)]
@@ -49,9 +34,7 @@ struct Path<'a> {
 }
 
 pub fn inspect(text: &str) -> Result<String, String> {
-    if text.len() > MAX_INPUT_BYTES || !text.is_ascii() {
-        return Err(String::from("capture must be ASCII and at most 1 MiB"));
-    }
+    check_capture(text)?;
     let mut phase = Phase::Start;
     let mut echo = false;
     let mut context = None;
@@ -64,11 +47,9 @@ pub fn inspect(text: &str) -> Result<String, String> {
 
     for (index, raw) in text.lines().enumerate() {
         let line = index + 1;
-        if line > MAX_LINES || raw.len() > MAX_LINE_BYTES {
-            return Err(at(line, "capture exceeds physical record limit"));
-        }
-        let record = classify_line(raw, matches!(phase, Phase::Legend))
-            .map_err(|reason| at(line, reason))?;
+        check_record(line, raw)?;
+        let layout = Layout::Rib { in_legend: matches!(phase, Phase::Legend) };
+        let record = classify_line(raw, layout).map_err(|reason| at(line, reason))?;
         if matches!(phase, Phase::End) {
             if matches!(record, CaptureLine::Blank) {
                 continue;
@@ -105,6 +86,9 @@ pub fn inspect(text: &str) -> Result<String, String> {
                 }
                 phase = Phase::Table;
             }
+            CaptureLine::Framing(Framing::CefHeader(_)) => {
+                return Err(at(line, "unexpected CEF header in RIB capture"));
+            }
             CaptureLine::Blank => finish_context(&mut report, &mut context),
             CaptureLine::Pager => {
                 finish_context(&mut report, &mut context);
@@ -136,94 +120,6 @@ pub fn inspect(text: &str) -> Result<String, String> {
     Ok(report)
 }
 
-fn at(line: usize, reason: &str) -> String {
-    format!("line {}: {}", line, reason)
-}
-
-fn classify_line(raw: &str, in_legend: bool) -> Result<CaptureLine<'_>, &'static str> {
-    let pager = raw.contains("--More--");
-    if raw.as_bytes().iter().all(|byte| physical_byte(*byte)) {
-        let text = raw.trim_ascii();
-        if text.is_empty() {
-            return Ok(CaptureLine::Blank);
-        }
-        if let Some(framing) = recognize_framing(text, in_legend) {
-            return Ok(CaptureLine::Framing(framing));
-        }
-        if pager {
-            return Ok(CaptureLine::Pager);
-        }
-        let indented = raw.starts_with(' ') || raw.starts_with('\t');
-        return Ok(CaptureLine::Body { text, indented });
-    }
-
-    // A diagnostic projection can reject damaged framing, but cannot supply a frame.
-    let mut diagnostic = String::new();
-    for &byte in raw.as_bytes() {
-        if physical_byte(byte) {
-            diagnostic.push(byte as char);
-        }
-    }
-    if recognize_framing(diagnostic.trim_ascii(), in_legend).is_some() {
-        return Err("invalid physical capture framing");
-    }
-    Ok(if pager { CaptureLine::Pager } else { CaptureLine::Damaged })
-}
-
-fn physical_byte(byte: u8) -> bool {
-    matches!(byte, b'\t' | b' '..=b'~')
-}
-
-fn recognize_framing(text: &str, in_legend: bool) -> Option<Framing<'_>> {
-    if text.starts_with("Routing Table:")
-        || text.starts_with("IP Route Table for VRF")
-        || text.starts_with("IP routing table name is")
-    {
-        return Some(Framing::Scope);
-    }
-    if (text.starts_with('%') && !(in_legend && text.starts_with("% - ")))
-        || text.starts_with("Invalid input detected")
-        || text.starts_with("Ambiguous command")
-        || text.starts_with("Incomplete command")
-    {
-        return Some(Framing::DeviceError);
-    }
-    if let Some(command) = prompt_command(text) {
-        return Some(Framing::Command(command));
-    }
-    if text.starts_with("show ip route") || text.starts_with("Routing entry for ") {
-        return Some(Framing::Command(text));
-    }
-    if let Some(legend) = text.strip_prefix("Codes:") {
-        return Some(Framing::Legend(legend));
-    }
-    if text.starts_with("Gateway of last resort") {
-        return Some(Framing::Gateway(text));
-    }
-    None
-}
-
-fn prompt_command(text: &str) -> Option<&str> {
-    let parts = match text.split_once('#') {
-        Some((prefix, tail)) if !prefix.contains('>') => Some((prefix, tail)),
-        _ => text.split_once('>'),
-    };
-    let (prefix, tail) = parts?;
-    if prompt_hostname(prefix.as_bytes()) {
-        return Some(tail.trim_ascii());
-    }
-    None
-}
-
-fn prompt_hostname(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes != b"--More--"
-        && bytes.iter().all(|byte| {
-            matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-            | b'_' | b'.' | b'-' | b':' | b'/' | b'(' | b')')
-        })
-}
-
 fn gateway_banner(text: &str) -> bool {
     if text == "Gateway of last resort is not set" {
         return true;
@@ -251,13 +147,6 @@ fn legend_entry(words: &[&str]) -> bool {
             matches!(*byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'+' | b'%')
         }),
         _ => false,
-    }
-}
-
-fn canonical_prefix(text: &str) -> bool {
-    match text.split_once('/') {
-        Some((_, length)) => !(length.len() > 1 && length.starts_with('0')) && prefix(text).is_ok(),
-        None => false,
     }
 }
 
@@ -409,18 +298,6 @@ fn via_path<'a>(words: &[&'a str]) -> Option<Path<'a>> {
     })
 }
 
-fn interface_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && matches!(bytes[0], b'A'..=b'Z' | b'a'..=b'z')
-        && bytes.iter().any(|byte| matches!(*byte, b'0'..=b'9'))
-        && bytes.iter().all(|byte| {
-            matches!(*byte,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b':')
-        })
-}
-
 fn age(text: &str) -> bool {
     let parts: Vec<&str> = text.split(':').collect();
     match parts.as_slice() {
@@ -483,8 +360,4 @@ fn finish_context(report: &mut String, context: &mut Option<Context<'_>>) {
             withhold(report, previous.origin.line, "missing-path");
         }
     }
-}
-
-fn withhold(report: &mut String, line: usize, reason: &str) {
-    report.push_str(&format!("withheld\t{}\t{}\n", line, reason));
 }
