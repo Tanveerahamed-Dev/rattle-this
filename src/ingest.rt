@@ -326,7 +326,7 @@ fn expect_fields(fields: &[&str], count: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn identifier(value: &str) -> Result<String, &'static str> {
+pub(crate) fn identifier(value: &str) -> Result<String, &'static str> {
     if value.is_empty() || value.len() > 64 {
         return Err("identifier must contain 1 to 64 characters");
     }

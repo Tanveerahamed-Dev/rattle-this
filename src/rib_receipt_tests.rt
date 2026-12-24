@@ -1,0 +1,113 @@
+use super::rib_receipt::{TrustedReceipt, seal};
+use super::{digest, rib};
+
+const METADATA: &str = "rattle-rib-source 1\nacquisition run-1\nissuer source-lab\ndevice edge-1\nrealm lab\nrelease -\nobserved-at -";
+const CLAIMS: &str = "rattle-rib-source 1\nacquisition run-1\nissuer source-lab\ndevice edge-1\nrealm lab\nrelease xe-17.6.1\nobserved-at ";
+const CAPTURE: &str = "Codes: C - connected\nGateway of last resort is not set\nC 192.0.2.0/24 is directly connected, Vlan4\n";
+
+#[test]
+fn receipt_is_deterministic_and_reopens_the_exact_inspect_report() {
+    let metadata = "rattle-rib-source 1\r\nacquisition run-1\r\nissuer source-lab\r\ndevice edge-1\r\nrealm lab\r\nrelease -\r\nobserved-at -\r\n";
+    let receipt = seal(metadata, CAPTURE).unwrap();
+    assert_eq!(receipt, seal(metadata, CAPTURE).unwrap());
+    assert_ne!(receipt, seal(METADATA, CAPTURE).unwrap());
+    assert!(receipt.contains("release\t-\nobserved-at\t-\nscope\tipv4\tdefault\trib\n"));
+    assert!(receipt.contains(&format!(
+        "metadata\t{}\t{}\n",
+        metadata.len(),
+        digest::sha256(metadata.as_bytes())
+    )));
+    let trusted = digest::sha256(receipt.as_bytes());
+    let reopened = TrustedReceipt::check(&trusted, &receipt).unwrap();
+    assert_eq!(
+        reopened.reopen(metadata, CAPTURE).unwrap(),
+        rib::inspect(CAPTURE).unwrap()
+    );
+}
+
+#[test]
+fn reopened_receipt_requires_raw_digest_and_canonical_inputs() {
+    let receipt = seal(METADATA, CAPTURE).unwrap();
+    let trusted = digest::sha256(receipt.as_bytes());
+    let changed_bytes = format!("{}\n", receipt);
+    assert!(TrustedReceipt::check(&trusted, &changed_bytes).is_err());
+    let changed_digest = digest::sha256(changed_bytes.as_bytes());
+    assert!(
+        TrustedReceipt::check(&changed_digest, &changed_bytes)
+            .unwrap()
+            .reopen(METADATA, CAPTURE)
+            .is_err()
+    );
+    assert!(
+        TrustedReceipt::check(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &receipt
+        )
+        .is_err()
+    );
+    assert!(
+        TrustedReceipt::check(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &receipt
+        )
+        .is_err()
+    );
+    assert!(TrustedReceipt::check("beef", &receipt).is_err());
+    let reopened = TrustedReceipt::check(&trusted, &receipt).unwrap();
+    assert!(
+        reopened
+            .reopen(&format!("{}\n", METADATA), CAPTURE)
+            .is_err()
+    );
+    assert!(
+        reopened
+            .reopen(METADATA, &format!("{}\n", CAPTURE))
+            .is_err()
+    );
+    assert!(seal(METADATA, "Codes: C - connected\n").is_err());
+}
+
+#[test]
+fn metadata_records_are_ordered_and_accept_only_one_separator() {
+    for invalid in [
+        "rattle-rib-source 1\nissuer source-lab\nacquisition run-1\ndevice edge-1\nrealm lab\nrelease -\nobserved-at -",
+        "rattle-rib-source 1\nacquisition  run-1\nissuer source-lab\ndevice edge-1\nrealm lab\nrelease -\nobserved-at -",
+        "rattle-rib-source 1\nacquisition run-1\nissuer\tsource-lab\ndevice edge-1\nrealm lab\nrelease -\nobserved-at -",
+        "rattle-rib-source 1\nacquisition run-1\nissuer -\ndevice edge-1\nrealm lab\nrelease -\nobserved-at -",
+        "rattle-rib-source 1\nacquisition run-1\nissuer source-lab\ndevice edge-1\nrealm café\nrelease -\nobserved-at -",
+        "rattle-rib-source 1\nacquisition run-1\nissuer source-lab\n\ndevice edge-1\nrealm lab\nrelease -\nobserved-at -",
+    ] {
+        assert!(seal(invalid, CAPTURE).is_err());
+    }
+    assert!(seal(&format!("{}\n\n", METADATA), CAPTURE).is_err());
+    assert!(seal(&format!("{}\nobserved-at -", METADATA), CAPTURE).is_err());
+    assert!(seal(&format!("{}\r", METADATA), CAPTURE).is_err());
+}
+
+#[test]
+fn metadata_time_uses_gregorian_utc_calendar() {
+    for valid in [
+        "0001-01-01T00:00:00Z",
+        "2000-02-29T23:59:59Z",
+        "9999-12-31T23:59:59Z",
+    ] {
+        let receipt = seal(&format!("{}{}", CLAIMS, valid), CAPTURE).unwrap();
+        assert!(receipt.contains(&format!("release\txe-17.6.1\nobserved-at\t{}\n", valid)));
+    }
+    for invalid in [
+        "0000-01-01T00:00:00Z",
+        "1900-02-29T23:59:59Z",
+        "2026-04-31T23:59:59Z",
+        "2026-00-21T23:59:59Z",
+        "2026-07-00T23:59:59Z",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T23:60:59Z",
+        "2026-01-01T23:59:60Z",
+        "2026-01-01t23:59:59Z",
+        "2026-01-01T23:59:59+00:00",
+        "2026-01-01T23:59:59.0Z",
+        "2026-01-01T23:59:59Z ",
+    ] {
+        assert!(seal(&format!("{}{}", CLAIMS, invalid), CAPTURE).is_err());
+    }
+}

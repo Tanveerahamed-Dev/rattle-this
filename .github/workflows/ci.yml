@@ -43,6 +43,8 @@ jobs:
         run: bash scripts/smoke-reconciliation.sh bazel-bin/rattle_this
       - name: Inspect a synthetic IOS XE route capture
         run: bash scripts/smoke-rib.sh bazel-bin/rattle_this
+      - name: Seal and reopen offline IOS XE evidence
+        run: bash scripts/smoke-rib-receipt.sh bazel-bin/rattle_this
       - name: Verify the build kept the dependency lock intact
         run: bash scripts/check-lock.sh
       - name: Bind Linux executable to the checked candidate
