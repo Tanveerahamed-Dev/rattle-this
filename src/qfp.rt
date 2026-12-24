@@ -54,6 +54,18 @@ struct Query<'a> {
     prefix: Prefix,
 }
 
+pub(crate) struct Observation<'a> {
+    pub(crate) hostname: &'a str,
+    pub(crate) cidr: &'a str,
+    pub(crate) prefix: Prefix,
+    pub(crate) query_line: usize,
+    pub(crate) node_line: usize,
+    pub(crate) hw_line: usize,
+    pub(crate) length_line: usize,
+    pub(crate) prefix_line: usize,
+    pub(crate) words: [&'a str; 4],
+}
+
 enum Tail {
     Leaf,
     Urpf,
@@ -62,6 +74,28 @@ enum Tail {
 }
 
 pub fn inspect(text: &str) -> Result<String, String> {
+    let observed = parse(text)?;
+    Ok(format!(
+        "rattle-qfp\t1\t{}\ncapture\t{}\t{}\nview\tqfp-active\nquery-scope\tipv4\tglobal\nprompt\t{}\nquery\t{}\t{}\nleaf\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ndevice\tunknown\ninstance\tunknown\nacquired\tunknown\nadjacency\tunknown\ncoverage\tpartial\n",
+        PROFILE,
+        text.len(),
+        digest::sha256(text.as_bytes()),
+        observed.hostname,
+        observed.query_line,
+        observed.cidr,
+        observed.node_line,
+        observed.hw_line,
+        observed.length_line,
+        observed.prefix_line,
+        observed.cidr,
+        observed.words[0],
+        observed.words[1],
+        observed.words[2],
+        observed.words[3],
+    ))
+}
+
+pub(crate) fn parse(text: &str) -> Result<Observation<'_>, String> {
     let mut records = physical_records(text)?.into_iter();
     let echo = records
         .next()
@@ -129,24 +163,17 @@ pub fn inspect(text: &str) -> Result<String, String> {
         }
     }
 
-    Ok(format!(
-        "rattle-qfp\t1\t{}\ncapture\t{}\t{}\nview\tqfp-active\nquery-scope\tipv4\tglobal\nprompt\t{}\nquery\t{}\t{}\nleaf\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\ndevice\tunknown\ninstance\tunknown\nacquired\tunknown\nadjacency\tunknown\ncoverage\tpartial\n",
-        PROFILE,
-        text.len(),
-        digest::sha256(text.as_bytes()),
-        query.hostname,
-        echo.line,
-        query.cidr,
-        node.line,
-        hw.line,
-        length.line,
-        key.line,
-        query.cidr,
-        words[0],
-        words[1],
-        words[2],
-        words[3],
-    ))
+    Ok(Observation {
+        hostname: query.hostname,
+        cidr: query.cidr,
+        prefix: query.prefix,
+        query_line: echo.line,
+        node_line: node.line,
+        hw_line: hw.line,
+        length_line: length.line,
+        prefix_line: key.line,
+        words,
+    })
 }
 
 fn physical_records(text: &str) -> Result<Vec<Record<'_>>, String> {

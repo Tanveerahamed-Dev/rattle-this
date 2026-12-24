@@ -1,0 +1,11 @@
+rattle-qfp-source 1
+acquisition lab-run-after
+issuer synthetic-issuer
+device branch-claim
+realm example-network
+release ios-xe-synthetic
+instance qfp-0
+routing-context global
+start 2024-02-29T23:59:59Z
+end 2024-03-01T00:00:00Z
+capture-sha256 dd7eb38a1bb4fc0244bd4e9d96598862c29cb6000cfaa1a23a80154c63827f45
