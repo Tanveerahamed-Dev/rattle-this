@@ -42,6 +42,10 @@ if [[ $(git -C "$upstream" rev-parse HEAD) != "$upstream_commit" ]]; then
     echo "Unexpected Rattle source revision in $upstream." >&2
     exit 1
 fi
+if [[ -n $(git -C "$upstream" status --porcelain --untracked-files=all) ]]; then
+    echo "Rattle source checkout has local changes in $upstream." >&2
+    exit 1
+fi
 
 if ! verify "$compiler_sha" "$compiler"; then
     # Compiled upstream source, independently reproduced by multiple builders.
