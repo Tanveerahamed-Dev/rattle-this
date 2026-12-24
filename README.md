@@ -37,8 +37,9 @@ bash scripts/smoke-fp.sh
 bash scripts/smoke-qfp.sh
 bash scripts/smoke-qfp-provenance.sh
 bash scripts/smoke-adjacency.sh
+bash scripts/smoke-prefix-adjacency.sh
 ```
 
 Fixture tests check expected outcomes for specific inputs. A formal proof checks a stated property under its assumptions. Rattle checks proof obligations over its intermediate representation and relies on a trusted front end. A build using `--unproved` skips those obligations. [Rattle verification model](https://github.com/anthropics/rattle#overview) · [Unproved builds](https://github.com/anthropics/rattle/tree/main/rattle#building-without-proofs)
 
-[Architecture and scope](docs/architecture.md) · [Snapshot and target records](docs/records.md) · [Reconciliation and replay](docs/reconciliation.md) · [Offline IOS XE route inspection](docs/ios-xe-rib.md) · [Offline IOS XE CEF inspection](docs/ios-xe-cef.md) · [Offline IOS XE ESP inspection](docs/ios-xe-fp.md) · [Offline IOS XE QFP inspection](docs/ios-xe-qfp.md) · [QFP capture correlation](docs/ios-xe-qfp-provenance.md) · [ESP and QFP adjacency correlation](docs/ios-xe-adjacency.md) · [Engineering workflow](docs/engineering.md)
+[Architecture and scope](docs/architecture.md) · [Snapshot and target records](docs/records.md) · [Reconciliation and replay](docs/reconciliation.md) · [Offline IOS XE route inspection](docs/ios-xe-rib.md) · [Offline IOS XE CEF inspection](docs/ios-xe-cef.md) · [Offline IOS XE ESP inspection](docs/ios-xe-fp.md) · [Offline IOS XE QFP inspection](docs/ios-xe-qfp.md) · [QFP capture correlation](docs/ios-xe-qfp-provenance.md) · [ESP and QFP adjacency correlation](docs/ios-xe-adjacency.md) · [Direct prefix to adjacency correlation](docs/ios-xe-prefix-adjacency.md) · [Engineering workflow](docs/engineering.md)
