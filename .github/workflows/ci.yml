@@ -29,6 +29,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rattle and Bazel
         run: bash scripts/bootstrap-rattle.sh
+      - name: Check packaging rejection and replay isolation
+        run: bash scripts/test-evidence-controls.sh
       - name: Build and check proofs
         run: .toolchain/bin/bazel build --jobs=2 //:rattle-this
       - name: Run Rattle tests

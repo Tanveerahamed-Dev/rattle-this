@@ -17,7 +17,7 @@ if ! grep -qw avx2 /proc/cpuinfo; then
     exit 1
 fi
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 toolchain="$root/.toolchain"
 upstream="$toolchain/upstream"
 compiler="$upstream/rattle/build/rattle"
@@ -38,12 +38,21 @@ if [[ ! -d "$upstream/.git" ]]; then
     mv -T "$scratch/upstream" "$upstream"
 fi
 
-if [[ $(git -C "$upstream" rev-parse HEAD) != "$upstream_commit" ]]; then
+actual_revision=$(git -C "$upstream" rev-parse --verify 'HEAD^{commit}')
+if [[ "$actual_revision" != "$upstream_commit" ]]; then
     echo "Unexpected Rattle source revision in $upstream." >&2
     exit 1
 fi
-if [[ -n $(git -C "$upstream" status --porcelain --untracked-files=all) ]]; then
+if ! source_status=$(git -C "$upstream" -c core.fsmonitor=false status --porcelain --untracked-files=all); then
+    echo "Cannot inspect Rattle source checkout in $upstream." >&2
+    exit 1
+fi
+if [[ -n "$source_status" ]]; then
     echo "Rattle source checkout has local changes in $upstream." >&2
+    exit 1
+fi
+if ! git -C "$upstream" ls-files -v | awk 'substr($0,1,2)!="H " { bad=1 } END { exit bad }'; then
+    echo "Rattle source checkout index has special tracked-file flags in $upstream." >&2
     exit 1
 fi
 

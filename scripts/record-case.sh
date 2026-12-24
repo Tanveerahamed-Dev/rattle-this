@@ -8,6 +8,9 @@ if [[ $# != 5 ]]; then
 fi
 
 destination=$1
+if [[ "$destination" != /* ]]; then
+    destination="$PWD/$destination"
+fi
 for input in "${@:2}"; do
     if [[ ! -f "$input" ]]; then
         printf 'Expected a regular file: %s\n' "$input" >&2
