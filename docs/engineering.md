@@ -54,6 +54,8 @@ The checker validates the exact Git tree, compiler and executable, declared acto
 
 ## Distinguish verification from integration
 
+The [proposed Assisted admission seed](admission.md) defines the supported Linux roster and the maintainer-controlled activation evidence. Its hosted CI evidence applies to the tested revision. Effective GitHub protection and the independent manual decision each need their own verification.
+
 GitHub Actions builds the Rattle target on Linux, runs Rattle tests, and exercises the CLI against synthetic snapshots. Independent review and verification are required by this project's acceptance process. Verify active repository rules and their exact check contexts before claiming branch protection. Verify that the independent identity can publish a status for the tested candidate before relying on that status at integration. [Current workflow](../.github/workflows/ci.yml)
 
 Use native x86-64 Linux with AVX2 for verified build and integration work. Windows compatibility remains open. Runtime tests establish behavior on their stated inputs. For critical behaviors, formal verification evidence names the property, exact model and artifact, qualified tool and command, trusted assumptions, verified bounds, reachable states, useful completion, and recovery under explicit faults. Trace the property into implementation and identify the covered forwarding features and evidence assumptions. An open goal or timeout leaves the obligation open. State the coverage of Rattle's intermediate representation obligations and the trusted front end. [Toolchain instructions](../README.md#toolchain-and-validation) · [Rattle verification model](https://github.com/anthropics/rattle#overview)

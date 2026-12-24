@@ -1,0 +1,32 @@
+{
+  "profile": "rattle-linux-seed-v1",
+  "repository_id": "1509548124",
+  "jobs": [
+    "policy",
+    "evidence-checks",
+    "proof"
+  ],
+  "pins": {
+    ".bazelversion": "ea5c03ac72d50565d704d4bb619237f8cdbd0f1f72f91c49762e66521e9a6126",
+    ".gitattributes": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c",
+    ".github/workflows/ci.yml": "9f4530635d2a964d785c23c32ecf5bae7d729794a42b2f79bd7617df0ce8c49b",
+    ".gitignore": "52e1d3ecbe55f0a8d60ac730fc0807acdd057aba45c45697bbe94657ff732e3e",
+    "AGENTS.md": "531aa1e961e6ea96c357bc7aa4895b8258f86eb228d000591c7e0b6ac745173d",
+    "BUILD.bazel": "7d94046cffd7d5b4349d987f8b1453c02be7a04bcfd2a2bab42a6d8cd8193e41",
+    "MODULE.bazel": "c5bbdb8de231e5e99b1ff987e22506e1ce1f1c2683bc1122adfea5da3fc7eae8",
+    "MODULE.bazel.lock": "d27c0baad0207070a6e24a86d7eca7ea514d02cc7938c37bd2981ca037b10665",
+    "docs/admission.md": "5a015ca9f92256f991aedf03c09a021b608d375a29cfd5a8bad448dea1a83f47",
+    "docs/engineering.md": "b1fe3d3afd2e57158cd44263e657bb9f1cc0ae36dd8fa29682b5d854c9f73989",
+    "engineering/check_admission.py": "f169676411729909184fb65150f8ccf057ab6622278040bb4226c00fe66d0d8d",
+    "engineering/check_receipt.py": "5b1a211896bbb21fbf30ef2dca3be6a5d064392240a97a12e93cd51a6337cfb0",
+    "engineering/profile.json": "37b64c50b64953b111d26bba552a7881256843c5030a8e660e68d531f9029f96",
+    "engineering/test_admission.py": "48d5e18544999b394aecc4340164a074b347ba19daa7efe94530bf152b4e2bf0",
+    "engineering/test_check_receipt.py": "f9d419d9e664d85d3a12cc618919a153b5f914ba4f1813deaceeeea0b052eabc",
+    "scripts/bootstrap-rattle.sh": "19cac5cd21291b79ca703d2078bc637c43317fac5b5ed9fb953981e57d99ab8c",
+    "scripts/check-lock.sh": "e2304fccbf411fe7a0094f9f95c6eb2cc53e9d898f67cd99390b2fd58df8e450",
+    "scripts/record-case.sh": "7267e03a095a8e7c5bdc6884d386cf5895673a5e89497c5cb9df366ea11f7590",
+    "scripts/smoke.sh": "5d234f4df18c3c720c1feb4d21bb0ad786fb45379851bd1ae9ff44caf4e7adcc",
+    "scripts/stage-candidate.sh": "539f3bc6c7dd830e03e54e2b36c0ed6b19912874c506ffdd4cf766bc277980b1",
+    "scripts/test-evidence-controls.sh": "94d9c8df0d03bc74ad84bcf48bce29a7478c5294ad198258ee375d158e173e0f"
+  }
+}
