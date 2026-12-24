@@ -1,0 +1,152 @@
+use super::adjacency_capture;
+use super::loadbalance::resolve;
+use super::loadbalance_group::{loadinfo, roster, write_detail};
+use super::prefix_adjacency::{Layout, parse_prefix};
+
+const PREFIX: &str = "203.0.113.0/24";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn f0_group(types: &str, ids: &str, buckets: &str, colors: &str) -> String {
+    format!(
+        "lab#show platform software loadinfo switch active f0 index 291\nNumber of loadinfo objects: 9\n\nIndex: 0x0123, Flags: unknown, Hash Algorithm: , Number of Paths: 2, Number of buckets: 5\nAnti-polarising Factor: 0x8A\nNext Object Type: {}\nNext obj handle: {}\nHash Buckets: {}\nColor Buckets Map: {}\naom id: 16, HW handle: (nil)\nlab#",
+        types, ids, buckets, colors,
+    )
+}
+
+fn router_roster(sha: &str, members: &str) -> String {
+    format!(
+        "rattle-loadbalance-roster 1\nprefix {}\nprefix-sha256 {}\ngroup 101\nmembers 2\n{}",
+        PREFIX, sha, members,
+    )
+}
+
+#[test]
+fn f0_retains_numeric_roster_order_and_asymmetric_buckets() {
+    let capture = f0_group(
+        "OBJ_ADJACENCY, OBJ_ADJACENCY",
+        "0x35, 54",
+        "1, 0, 0, 0, 1",
+        "0, 0, 0, 0, 0",
+    );
+    let group = loadinfo(&capture).unwrap();
+    assert_eq!(group.number, 291);
+    assert_eq!(group.hostname, Some("lab"));
+    assert_eq!(group.members[0].id, 53);
+    assert_eq!(group.members[0].raw, "0x35");
+    assert_eq!(group.members[0].slots, Some(3));
+    assert_eq!(group.members[1].id, 54);
+    assert_eq!(group.members[1].slots, Some(2));
+    let mut report = String::new();
+    write_detail(&mut report, &group);
+    assert!(report.contains("loadinfo-index\t4\t0x0123\t2\t5\n"));
+    assert!(report.contains(
+        "loadinfo-members\t7\t0x35,54\nhash-buckets\t8\t1,0,0,0,1\ncolor-buckets\t9\t0,0,0,0,0\n"
+    ));
+}
+
+#[test]
+fn f0_refuses_aliases_non_direct_members_and_invalid_bucket_maps() {
+    for (types, ids, buckets, colors) in [
+        (
+            "OBJ_ADJACENCY, OBJ_ADJACENCY",
+            "0x35, 53",
+            "1,0,0,0,1",
+            "0,0,0,0,0",
+        ),
+        (
+            "OBJ_ADJACENCY, OBJ_LOADBALANCE",
+            "53, 54",
+            "1,0,0,0,1",
+            "0,0,0,0,0",
+        ),
+        (
+            "OBJ_ADJACENCY, OBJ_ADJACENCY",
+            "53,54,",
+            "1,0,0,0,1",
+            "0,0,0,0,0",
+        ),
+        (
+            "OBJ_ADJACENCY, OBJ_ADJACENCY",
+            "53,54",
+            "0,0,0,0,0",
+            "0,0,0,0,0",
+        ),
+        (
+            "OBJ_ADJACENCY, OBJ_ADJACENCY",
+            "53,54",
+            "1,0,2,0,1",
+            "0,0,0,0,0",
+        ),
+        (
+            "OBJ_ADJACENCY, OBJ_ADJACENCY",
+            "53,54",
+            "1,0,0,0,1",
+            "0,0,0,1,0",
+        ),
+        (
+            "OBJ_ADJACENCY, OBJ_ADJACENCY",
+            "53,54",
+            "1,0,0,0,01",
+            "0,0,0,0,0",
+        ),
+    ] {
+        assert!(loadinfo(&f0_group(types, ids, buckets, colors)).is_err());
+    }
+}
+
+#[test]
+fn router_roster_binds_raw_prefix_and_leaves_slots_unknown() {
+    let capture = router_roster(SHA, "member OBJ_ADJACENCY 0x35\nmember OBJ_ADJACENCY 54\n");
+    let group = roster(&capture, PREFIX, SHA).unwrap();
+    assert_eq!(group.number, 101);
+    assert_eq!(group.members[0].line, 6);
+    assert_eq!(group.members[1].line, 7);
+    assert!(group.members[0].slots.is_none());
+    let mut report = String::new();
+    write_detail(&mut report, &group);
+    assert!(
+        report.ends_with("roster-group\t4\t101\nroster-members\t5\t2\nhash-buckets\tunknown\n")
+    );
+    assert!(roster(&capture, "198.51.100.0/24", SHA).is_err());
+    assert!(roster(&capture, PREFIX, "different digest").is_err());
+    for rows in [
+        "member OBJ_ADJACENCY 0x35\nmember OBJ_ADJACENCY 53\n",
+        "member OBJ_ADJACENCY 53\n\nmember OBJ_ADJACENCY 54\n",
+        "member OBJ_ADJACENCY 53\nmember  OBJ_ADJACENCY 54\n",
+        "member OBJ_ADJACENCY 53\nmember OBJ_LOADBALANCE 54\n",
+    ] {
+        assert!(roster(&router_roster(SHA, rows), PREFIX, SHA).is_err());
+    }
+}
+
+#[test]
+fn loadbalance_prefix_modes_keep_direct_and_platform_guards() {
+    let f0 = "lab#show platform software ip switch active f0 cef prefix 198.51.100.0/24 detail\nForwarding Table\n198.51.100.0/24 -> OBJ_LOADBALANCE (0x123), urpf: 21\nPrefix Flags: Multipath\naom id: 16, HW handle: (nil) (created)\n";
+    let router = "lab#show platform software ip fp active cef prefix 203.0.113.0/24 detail\nForwarding Table\n203.0.113.0/24 -> OBJ_LOADBALANCE (0x65), urpf: 22\nPrefix Flags: Multipath\naom id: 41, HW handle: 0xA012 (created)\n";
+    let accidental_interface = "lab#show platform software ip fp active cef prefix 203.0.113.0/24 detail\nForwarding Table\n203.0.113.0/24 -> OBJ_LOADBALANCE (0x65), urpf: 22\nConnected Interface: 5\nPrefix Flags: Multipath\naom id: 41, HW handle: 0xA012 (created)\n";
+    assert!(parse_prefix(f0, Layout::F0Loadbalance).is_ok());
+    assert!(parse_prefix(router, Layout::EspLoadbalance).is_ok());
+    assert!(parse_prefix(f0, Layout::EspLoadbalance).is_err());
+    assert!(parse_prefix(router, Layout::F0Loadbalance).is_err());
+    assert!(parse_prefix(router, Layout::Direct).is_err());
+    assert!(parse_prefix(accidental_interface, Layout::EspLoadbalance).is_err());
+}
+
+#[test]
+fn f0_indexed_adjacent_observation_accepts_only_the_nil_profile() {
+    let capture = "lab#show platform software adjacency switch active f0 index 53\nNumber of adjacency objects: 9\nAdjacency id: 0x0035 (53)\nInterface: TenGigabitEthernet1/0/1, IF index: 31, Link Type: MCP_LINK_IP\nEncap: 02:0:0:0:0:11:02:0:0:0:0:22:08:0\nEncap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500\nNexthop addr: 192.0.2.7\naom id: 7, HW handle: (nil) (created)\n";
+    let observed = adjacency_capture::f0(capture).unwrap();
+    assert_eq!(observed.id.value.number, 53);
+    assert_eq!(observed.handle.value, "7");
+    assert!(adjacency_capture::esp(capture).is_err());
+}
+
+#[test]
+fn malformed_bundle_arity_fails_before_any_input_read() {
+    let paths = vec![String::from("not-a-fixture"); 7];
+    let failure = resolve("catalyst-f0", &paths).unwrap_err();
+    assert!(failure.contains("two through eight complete member bundles"));
+    let paths = vec![String::from("not-a-fixture"); 11];
+    let failure = resolve("esp-qfp", &paths).unwrap_err();
+    assert!(failure.contains("two through eight complete member bundles"));
+}

@@ -80,7 +80,10 @@ pub(crate) fn read_pair<'a>(
 }
 
 pub(crate) fn write_claims(report: &mut String, pair: &Pair<'_>) {
-    let left = &pair.esp_source;
+    write_context(report, &pair.esp_source, pair.esp.hostname);
+}
+
+pub(crate) fn write_context(report: &mut String, left: &Source<'_>, hostname: &str) {
     let _ = writeln!(
         report,
         "tier\toperator-supplied\nobservation-set\t{}\nissuer\t{}\ndevice-claim\t{}\nrealm\t{}\nrelease\t{}\ninstance-claim\t{}\nrouting-context-claim\tglobal\nprompt\t{}",
@@ -90,11 +93,16 @@ pub(crate) fn write_claims(report: &mut String, pair: &Pair<'_>) {
         left.claims.realm,
         left.claims.release,
         left.claims.instance,
-        pair.esp.hostname,
+        hostname,
     );
 }
 
 pub(crate) fn write_pair(report: &mut String, pair: &Pair<'_>) {
+    write_pair_observations(report, pair);
+    report.push_str("forwarding\tunknown\ncoverage\tpartial\n");
+}
+
+pub(crate) fn write_pair_observations(report: &mut String, pair: &Pair<'_>) {
     write_source(report, "esp", &pair.esp_source);
     write_source(report, "qfp", &pair.qfp_source);
     let esp = &pair.esp;
@@ -138,7 +146,7 @@ pub(crate) fn write_pair(report: &mut String, pair: &Pair<'_>) {
     );
     let _ = writeln!(
         report,
-        "interface\t{}\nnext-hop\t{}\nmtu\t{}\nencapsulation\t{}\nforwarding\tunknown\ncoverage\tpartial",
+        "interface\t{}\nnext-hop\t{}\nmtu\t{}\nencapsulation\t{}",
         comparison(esp.interface.value.name == qfp.interface.value),
         comparison(esp.next_hop.value == qfp.next_hop.value),
         comparison(esp.mtu.value == qfp.mtu.value),
@@ -192,7 +200,7 @@ pub(crate) fn write_source(report: &mut String, role: &str, source: &Source<'_>)
     );
 }
 
-fn normalized_encap(bytes: &[u8; 14]) -> String {
+pub(crate) fn normalized_encap(bytes: &[u8; 14]) -> String {
     let hex = b"0123456789abcdef";
     let mut text = String::new();
     for &byte in bytes {

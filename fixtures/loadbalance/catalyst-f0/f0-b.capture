@@ -1,0 +1,9 @@
+branch-f0#show platform software adjacency switch active f0 index 0x36
+Number of adjacency objects: 9
+Adjacency id: 0x000036 (54)
+Interface: TenGigabitEthernet1/0/2, IF index: 32, Link Type: MCP_LINK_IP
+Encap: 02:0:0:0:0:12:02:0:0:0:0:22:08:0
+Encap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500
+Nexthop addr: 192.0.2.8
+aom id: 7, HW handle: (nil) (created)
+branch-f0#

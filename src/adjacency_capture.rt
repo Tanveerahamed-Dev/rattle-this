@@ -4,6 +4,7 @@ use super::ios_capture::at;
 use super::qfp::{Record, exact_echo, physical_records};
 
 const ESP_ECHO: &str = "show platform software adjacency fp active index ";
+const F0_ECHO: &str = "show platform software adjacency switch active f0 index ";
 const QFP_ECHO: &str = "show platform hardware qfp active feature cef-mpls adjacency handle ";
 const QFP_ABBREVIATION: &str = "show pla hard qfp act feature cef-mpls adjacency handle ";
 
@@ -29,15 +30,36 @@ pub(crate) struct EspHandle<'a> {
     pub(crate) number: u64,
 }
 
-pub(crate) struct Esp<'a> {
+pub(crate) struct IndexedAdjacency<'a, H> {
     pub(crate) hostname: &'a str,
     pub(crate) query: Field<&'a str>,
     pub(crate) id: Field<AdjacencyId<'a>>,
-    pub(crate) handle: Field<EspHandle<'a>>,
+    pub(crate) handle: Field<H>,
     pub(crate) interface: Field<EspInterface<'a>>,
     pub(crate) next_hop: Field<&'a str>,
     pub(crate) mtu: Field<&'a str>,
     pub(crate) encap: Field<[u8; 14]>,
+}
+
+pub(crate) type Esp<'a> = IndexedAdjacency<'a, EspHandle<'a>>;
+pub(crate) type F0<'a> = IndexedAdjacency<'a, &'a str>;
+
+impl<'a, H> IndexedAdjacency<'a, H> {
+    fn with_handle<T>(self, value: T) -> IndexedAdjacency<'a, T> {
+        IndexedAdjacency {
+            hostname: self.hostname,
+            query: self.query,
+            id: self.id,
+            handle: Field {
+                line: self.handle.line,
+                value,
+            },
+            interface: self.interface,
+            next_hop: self.next_hop,
+            mtu: self.mtu,
+            encap: self.encap,
+        }
+    }
 }
 
 pub(crate) struct Qfp<'a> {
@@ -178,37 +200,85 @@ enum OptionalValue {
 
 pub(crate) fn esp(capture: &str) -> Result<Esp<'_>, String> {
     let mut reader = Reader::new(capture)?;
+    let adjacency = read_indexed(&mut reader, ESP_ECHO, "ESP")?;
+    let handle = esp_handle(adjacency.handle.value).ok_or_else(|| {
+        at(
+            adjacency.handle.line,
+            "invalid ESP created adjacency hardware handle",
+        )
+    })?;
+    reader.finish(adjacency.hostname)?;
+    Ok(adjacency.with_handle(handle))
+}
+
+pub(crate) fn f0(capture: &str) -> Result<F0<'_>, String> {
+    let mut reader = Reader::new(capture)?;
+    let adjacency = read_indexed(&mut reader, F0_ECHO, "F0")?;
+    let aom = nil_handle(adjacency.handle.value, true).ok_or_else(|| {
+        at(
+            adjacency.handle.line,
+            "expected F0 created nil adjacency handle",
+        )
+    })?;
+    reader.finish(adjacency.hostname)?;
+    Ok(adjacency.with_handle(aom))
+}
+
+fn read_indexed<'a>(
+    reader: &mut Reader<'a>,
+    command: &str,
+    role: &str,
+) -> Result<IndexedAdjacency<'a, &'a str>, String> {
     let (hostname, echo) = reader.echo()?;
-    let index = echo
-        .value
-        .strip_prefix(ESP_ECHO)
-        .ok_or_else(|| at(echo.line, "expected ESP adjacency index command"))?;
-    let number =
-        positive_index(index).ok_or_else(|| at(echo.line, "invalid ESP adjacency index"))?;
+    let index = echo.value.strip_prefix(command).ok_or_else(|| {
+        at(
+            echo.line,
+            &format!("expected {} adjacency index command", role),
+        )
+    })?;
+    let number = positive_index(index)
+        .ok_or_else(|| at(echo.line, &format!("invalid {} adjacency index", role)))?;
 
     let count = reader.esp_field("Number of adjacency objects:")?;
     if !positive_u32(count.value) {
-        return Err(at(count.line, "invalid ESP adjacency object count"));
+        return Err(at(
+            count.line,
+            &format!("invalid {} adjacency object count", role),
+        ));
     }
     let id = reader.esp_field("Adjacency id:")?;
     let ids = esp_id(id.value, number).ok_or_else(|| {
         at(
             id.line,
-            "ESP printed adjacency ID differs from the query or is invalid",
+            &format!(
+                "{} printed adjacency ID differs from the query or is invalid",
+                role
+            ),
         )
     })?;
     let interface = reader.esp_field("Interface:")?;
-    let interface_value = esp_interface(interface.value)
-        .ok_or_else(|| at(interface.line, "invalid ESP adjacency interface"))?;
+    let interface_value = esp_interface(interface.value).ok_or_else(|| {
+        at(
+            interface.line,
+            &format!("invalid {} adjacency interface", role),
+        )
+    })?;
     let encap = reader.esp_field("Encap:")?;
     let bytes: Vec<&str> = encap.value.split(':').collect();
-    let rewrite = encap_bytes(&bytes, 1)
-        .ok_or_else(|| at(encap.line, "invalid ESP untagged IPv4 ARPA encapsulation"))?;
+    let rewrite = encap_bytes(&bytes, 1).ok_or_else(|| {
+        at(
+            encap.line,
+            &format!("invalid {} untagged IPv4 ARPA encapsulation", role),
+        )
+    })?;
     let length = reader.esp_field("Encap Length:")?;
     let mtu = esp_mtu(length.value).ok_or_else(|| {
         at(
             length.line,
-            "invalid ESP adjacency encapsulation length, type or MTU",
+            &format!(
+                "invalid {} adjacency encapsulation length, type or MTU",
+                role
+            ),
         )
     })?;
     reader.optional_esp(&["Flags: no-l3-inject", "Flags: unknown"]);
@@ -219,11 +289,8 @@ pub(crate) fn esp(capture: &str) -> Result<Esp<'_>, String> {
     ipv4(next_hop.value).map_err(|error| at(next_hop.line, error))?;
     reader.optional_esp(&["IP FRR MCP_ADJ_IPFRR_NONE 0"]);
     let handle = reader.esp_field("aom id:")?;
-    let handle_value = esp_handle(handle.value)
-        .ok_or_else(|| at(handle.line, "invalid ESP created adjacency hardware handle"))?;
-    reader.finish(hostname)?;
 
-    Ok(Esp {
+    Ok(IndexedAdjacency {
         hostname,
         query: Field {
             line: echo.line,
@@ -233,10 +300,7 @@ pub(crate) fn esp(capture: &str) -> Result<Esp<'_>, String> {
             line: id.line,
             value: ids,
         },
-        handle: Field {
-            line: handle.line,
-            value: handle_value,
-        },
+        handle,
         interface: Field {
             line: interface.line,
             value: interface_value,
@@ -332,7 +396,7 @@ fn esp_value<'a>(text: &'a str, label: &str) -> Option<&'a str> {
     Some(value)
 }
 
-fn field_value<'a>(text: &'a str, label: &str, doubled: bool) -> Option<&'a str> {
+pub(crate) fn field_value<'a>(text: &'a str, label: &str, doubled: bool) -> Option<&'a str> {
     let (key, value) = text.split_once(':')?;
     if !same_words(key, label) {
         return None;
@@ -486,4 +550,15 @@ pub(crate) fn esp_handle(text: &str) -> Option<EspHandle<'_>> {
         token,
         number: hardware_handle(token)?,
     })
+}
+
+pub(crate) fn nil_handle(text: &str, created: bool) -> Option<&str> {
+    let (aom, handle) = text.split_once(',')?;
+    let aom = aom.trim_ascii();
+    u32_value(aom)?;
+    let expected = if created { "(nil) (created)" } else { "(nil)" };
+    if !same_words(esp_value(handle, "HW handle:")?, expected) {
+        return None;
+    }
+    Some(aom)
 }

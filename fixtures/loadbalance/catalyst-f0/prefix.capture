@@ -1,0 +1,7 @@
+branch-f0#show platform software ip switch active f0 cef prefix 198.51.100.0/24 detail
+Forwarding Table
+198.51.100.0/24 -> OBJ_LOADBALANCE (0x123), urpf: 21
+Prefix Flags: Multipath
+aom id: 16, HW handle: (nil) (created)
+QPPB precedence: 2
+branch-f0#

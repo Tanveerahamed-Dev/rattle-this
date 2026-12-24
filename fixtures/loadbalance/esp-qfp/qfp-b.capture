@@ -1,0 +1,9 @@
+branch-router# show platform hardware qfp active feature cef-mpls adjacency handle 0x102
+Adj Type: : IPV4 Adjacency
+Encap Len: : 14
+L3 MTU: : 1514
+Output UIDB: :
+Interface Name: GigabitEthernet0/0/2
+Encap: : 02 00 00 00 00 12 02 00 00 00 00 22 08 00
+Next Hop Address: : 192.0.2.108
+branch-router#
