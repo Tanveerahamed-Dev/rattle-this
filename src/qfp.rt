@@ -241,7 +241,9 @@ fn prefix_network(text: &str, length: u8) -> Option<u32> {
 fn known_metadata(text: &str, allowed: &[&str]) -> bool {
     match text.split_once(':') {
         Some((label, value)) => {
-            allowed.contains(&label.trim_ascii_end()) && !value.trim_ascii().is_empty()
+            let value = value.trim_ascii();
+            let payload = value.strip_prefix(':').unwrap_or(value).trim_ascii();
+            allowed.contains(&label.trim_ascii_end()) && !payload.is_empty()
         }
         None => false,
     }
