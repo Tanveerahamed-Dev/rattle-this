@@ -42,3 +42,8 @@ require_rejection "$scratch/no-echo.txt"
 sed '$d' "$capture" > "$scratch/damaged.txt"
 printf '\0 branch-esp#' >> "$scratch/damaged.txt"
 require_rejection "$scratch/damaged.txt"
+{
+    printf '%s\n' '192.0.2.1/32-#show platform software ip fp active cef detail' 'Forwarding Table'
+    printf '\033[31m192.0.2.1/32->\033[0m\n'
+} > "$scratch/styled-prompt.txt"
+require_rejection "$scratch/styled-prompt.txt"
