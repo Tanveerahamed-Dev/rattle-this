@@ -1,0 +1,5 @@
+branch-qa# show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact
+Gtrie Node Type: Leaf Node
+HW Content: : AbCd1234 00112233 00000001 ffeeddcc
+Prefix Length: 24
+Prefix: C6 33 64

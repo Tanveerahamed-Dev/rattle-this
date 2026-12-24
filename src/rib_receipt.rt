@@ -138,7 +138,7 @@ fn claim_id<'a>(text: &'a str, field: &str) -> Result<&'a str, String> {
     Ok(text)
 }
 
-fn utc_timestamp(text: &str) -> bool {
+pub(crate) fn utc_timestamp(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() != 20
         || bytes[4] != b'-'

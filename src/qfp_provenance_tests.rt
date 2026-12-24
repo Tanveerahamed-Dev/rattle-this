@@ -1,0 +1,127 @@
+use super::digest;
+use super::qfp_provenance::correlate;
+
+const BEFORE: &str = "branch-test# show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\nGtrie Node Type: Leaf Node\nHW Content: : 0aAABB00 00000011 11223344 dEaDbeef\nPrefix Length: 24\nPrefix: C6 33 64\n";
+const AFTER: &str = "\nbranch-test#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\nGtrie Node Type: Leaf Node\nHW Content: : 0AAABB00 00000011 11223344 DEADBEEF\nPrefix Length: 24\nPrefix: c6 33 64\n";
+const OTHER_PROMPT: &str = "BRANCH-TEST#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\nGtrie Node Type: Leaf Node\nHW Content: : 0AAABB00 00000011 11223344 DEADBEEF\nPrefix Length: 24\nPrefix: c6 33 64\n";
+const OTHER_PREFIX: &str = "branch-test#show platform hardware qfp active feature cef-mpls prefix ip 203.0.113.0/24 exact\nGtrie Node Type: Leaf Node\nHW Content: : 0AAABB00 00000011 11223344 DEADBEEF\nPrefix Length: 24\nPrefix: CB 00 71\n";
+const REORDERED: &str = "branch-test#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\nGtrie Node Type: Leaf Node\nHW Content: : 0AAABB00 11223344 00000011 DEADBEEF\nPrefix Length: 24\nPrefix: c6 33 64\n";
+const T0: &str = "2024-02-29T23:59:57Z";
+const T1: &str = "2024-02-29T23:59:58Z";
+const T2: &str = "2024-02-29T23:59:59Z";
+const T3: &str = "2024-03-01T00:00:00Z";
+const CONTEXT: [&str; 5] = ["lab-issuer", "lab-device", "lab-net", "ios-xe-lab", "qfp-0"];
+
+fn metadata(
+    acquisition: &str,
+    context: [&str; 5],
+    start: &str,
+    end: &str,
+    capture: &str,
+) -> String {
+    format!(
+        "rattle-qfp-source 1\nacquisition {}\nissuer {}\ndevice {}\nrealm {}\nrelease {}\ninstance {}\nrouting-context global\nstart {}\nend {}\ncapture-sha256 {}\n",
+        acquisition,
+        context[0],
+        context[1],
+        context[2],
+        context[3],
+        context[4],
+        start,
+        end,
+        digest::sha256(capture.as_bytes()),
+    )
+}
+
+#[test]
+fn qfp_correlation_binds_exact_inputs_and_preserves_both_line_sets() {
+    let before = metadata("run-1", CONTEXT, T0, T1, BEFORE);
+    let after = metadata("run-2", CONTEXT, T2, T3, AFTER);
+    let report = correlate(&before, BEFORE, &after, AFTER).unwrap();
+    assert!(report.starts_with("rattle-qfp-correlation\t1\nreader\tios-xe-ipv4-qfp-prefix-exact\t1\ntier\toperator-supplied\nquery-scope\tipv4\tglobal\nselector\tqfp-active\nissuer\tlab-issuer\ndevice-claim\tlab-device\nrealm\tlab-net\nrelease\tios-xe-lab\ninstance-claim\tqfp-0\nrouting-context-claim\tglobal\nprompt\tbranch-test\nprefix\t198.51.100.0/24\n"));
+    for (role, sidecar, capture) in [("before", &before, BEFORE), ("after", &after, AFTER)] {
+        assert!(report.contains(&format!(
+            "{}-metadata\t{}\t{}\n{}-capture\t{}\t{}\n",
+            role,
+            sidecar.len(),
+            digest::sha256(sidecar.as_bytes()),
+            role,
+            capture.len(),
+            digest::sha256(capture.as_bytes()),
+        )));
+    }
+    assert!(
+        report.contains("before-leaf\t1\t2\t3\t4\t5\t0aAABB00\t00000011\t11223344\tdEaDbeef\n")
+    );
+    assert!(report.contains("after-leaf\t2\t3\t4\t5\t6\t0AAABB00\t00000011\t11223344\tDEADBEEF\n"));
+    assert!(report.ends_with("capture-bytes\tdifferent\nreported-hardware-words\tsame\nadjacency\tunknown\ncoverage\tpartial\n"));
+}
+
+#[test]
+fn qfp_comparisons_distinguish_duplicate_bytes_and_ordered_words() {
+    let before = metadata("run-1", CONTEXT, T0, T0, BEFORE);
+    let duplicate = metadata("run-2", CONTEXT, T2, T2, BEFORE);
+    let same = correlate(&before, BEFORE, &duplicate, BEFORE).unwrap();
+    assert!(same.contains("capture-bytes\tsame\nreported-hardware-words\tsame\n"));
+    let swapped = metadata("run-2", CONTEXT, T2, T2, REORDERED);
+    let different = correlate(&before, BEFORE, &swapped, REORDERED).unwrap();
+    assert!(different.contains("capture-bytes\tdifferent\nreported-hardware-words\tdifferent\n"));
+}
+
+#[test]
+fn qfp_correlation_refuses_context_time_query_and_digest_mismatches() {
+    let before = metadata("run-1", CONTEXT, T0, T1, BEFORE);
+    for index in 0..5 {
+        let mut distinct = CONTEXT;
+        distinct[index] = "other";
+        let other = metadata("run-2", distinct, T2, T3, AFTER);
+        assert!(correlate(&before, BEFORE, &other, AFTER).is_err());
+    }
+    for after in [
+        metadata("run-1", CONTEXT, T2, T3, AFTER),
+        metadata("run-2", CONTEXT, T1, T3, AFTER),
+        metadata("run-2", CONTEXT, T3, T2, AFTER),
+        metadata(
+            "run-2",
+            CONTEXT,
+            "2025-02-29T00:00:00Z",
+            "2025-03-01T00:00:00Z",
+            AFTER,
+        ),
+        metadata("run-2", CONTEXT, T2, T3, BEFORE),
+    ] {
+        assert!(correlate(&before, BEFORE, &after, AFTER).is_err());
+    }
+    for capture in [OTHER_PROMPT, OTHER_PREFIX] {
+        let after = metadata("run-2", CONTEXT, T2, T3, capture);
+        assert!(correlate(&before, BEFORE, &after, capture).is_err());
+    }
+    let complete = metadata("run-2", CONTEXT, T2, T3, AFTER);
+    assert!(correlate(&complete, AFTER, &before, BEFORE).is_err());
+}
+
+#[test]
+fn qfp_source_sidecar_uses_exact_order_values_and_raw_bytes() {
+    let before = metadata("run-1", CONTEXT, T0, T1, BEFORE);
+    for id in ["-", "UnKnOwN", "two  words", "run-2\t"] {
+        let invalid = metadata(id, CONTEXT, T2, T3, AFTER);
+        assert!(correlate(&before, BEFORE, &invalid, AFTER).is_err());
+    }
+    let digest = digest::sha256(AFTER.as_bytes());
+    let crlf = format!(
+        "rattle-qfp-source 1\r\nacquisition run-2\r\nissuer lab-issuer\r\ndevice lab-device\r\nrealm lab-net\r\nrelease ios-xe-lab\r\ninstance qfp-0\r\nrouting-context global\r\nstart {}\r\nend {}\r\ncapture-sha256 {}",
+        T2, T3, digest,
+    );
+    let report = correlate(&before, BEFORE, &crlf, AFTER).unwrap();
+    assert!(report.contains(&format!(
+        "after-metadata\t{}\t{}\n",
+        crlf.len(),
+        digest::sha256(crlf.as_bytes()),
+    )));
+    assert!(correlate(&before, BEFORE, &format!("{}\n\n", crlf), AFTER).is_err());
+    let invalid_order = format!(
+        "rattle-qfp-source 1\nissuer lab-issuer\nacquisition run-2\ndevice lab-device\nrealm lab-net\nrelease ios-xe-lab\ninstance qfp-0\nrouting-context global\nstart {}\nend {}\ncapture-sha256 {}",
+        T2, T3, digest,
+    );
+    assert!(correlate(&before, BEFORE, &invalid_order, AFTER).is_err());
+}

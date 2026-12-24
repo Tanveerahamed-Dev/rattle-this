@@ -1,0 +1,200 @@
+use std::fmt::Write;
+
+use super::digest;
+use super::ingest::identifier;
+use super::qfp::{self, Observation};
+use super::rib_receipt::utc_timestamp;
+
+struct Claims<'a> {
+    acquisition: &'a str,
+    issuer: &'a str,
+    device: &'a str,
+    realm: &'a str,
+    release: &'a str,
+    instance: &'a str,
+    start: &'a str,
+    end: &'a str,
+    capture_sha256: &'a str,
+}
+
+struct Acquisition<'a> {
+    claims: Claims<'a>,
+    metadata: &'a str,
+    capture: &'a str,
+    observation: Observation<'a>,
+}
+
+pub(crate) fn correlate(
+    before_metadata: &str,
+    before_capture: &str,
+    after_metadata: &str,
+    after_capture: &str,
+) -> Result<String, String> {
+    let before = acquisition(before_metadata, before_capture)
+        .map_err(|error| format!("before: {}", error))?;
+    let after =
+        acquisition(after_metadata, after_capture).map_err(|error| format!("after: {}", error))?;
+    let basis = &before.claims;
+    let target = &after.claims;
+    if basis.acquisition == target.acquisition {
+        return Err(String::from(
+            "QFP correlation requires distinct acquisition identifiers",
+        ));
+    }
+    if basis.issuer != target.issuer
+        || basis.device != target.device
+        || basis.realm != target.realm
+        || basis.release != target.release
+        || basis.instance != target.instance
+    {
+        return Err(String::from("QFP operator-supplied context claims differ"));
+    }
+    // The UTC validator admits one fixed-width Gregorian form, which sorts chronologically.
+    if basis.end >= target.start {
+        return Err(String::from(
+            "before QFP acquisition must end before the after acquisition starts",
+        ));
+    }
+    if before.observation.hostname != after.observation.hostname {
+        return Err(String::from("QFP capture prompt labels differ"));
+    }
+    if before.observation.prefix != after.observation.prefix {
+        return Err(String::from("QFP exact query prefixes differ"));
+    }
+    let mut report = format!(
+        "rattle-qfp-correlation\t1\nreader\t{}\t1\ntier\toperator-supplied\nquery-scope\tipv4\tglobal\nselector\tqfp-active\nissuer\t{}\ndevice-claim\t{}\nrealm\t{}\nrelease\t{}\ninstance-claim\t{}\nrouting-context-claim\tglobal\nprompt\t{}\nprefix\t{}\n",
+        qfp::PROFILE,
+        basis.issuer,
+        basis.device,
+        basis.realm,
+        basis.release,
+        basis.instance,
+        before.observation.hostname,
+        before.observation.cidr,
+    );
+    write_acquisition(&mut report, "before", &before);
+    write_acquisition(&mut report, "after", &after);
+    let capture_comparison = if before.capture == after.capture {
+        "same"
+    } else {
+        "different"
+    };
+    let words_match = (0..4).all(|index| {
+        before.observation.words[index].eq_ignore_ascii_case(after.observation.words[index])
+    });
+    let words_comparison = if words_match { "same" } else { "different" };
+    let _ = writeln!(
+        report,
+        "capture-bytes\t{}\nreported-hardware-words\t{}\nadjacency\tunknown\ncoverage\tpartial",
+        capture_comparison, words_comparison
+    );
+    Ok(report)
+}
+
+fn acquisition<'a>(metadata: &'a str, capture: &'a str) -> Result<Acquisition<'a>, String> {
+    let claims = parse_metadata(metadata)?;
+    if digest::sha256(capture.as_bytes()) != claims.capture_sha256 {
+        return Err(String::from("QFP source capture digest mismatch"));
+    }
+    let observation = qfp::parse(capture)?;
+    Ok(Acquisition {
+        claims,
+        metadata,
+        capture,
+        observation,
+    })
+}
+
+fn parse_metadata(metadata: &str) -> Result<Claims<'_>, String> {
+    if !metadata.is_ascii() {
+        return Err(String::from("QFP source metadata must be ASCII"));
+    }
+    let mut lines = metadata.lines();
+    if lines.next() != Some("rattle-qfp-source 1") {
+        return Err(String::from("expected rattle-qfp-source 1"));
+    }
+    let acquisition = claim_id(record(lines.next(), "acquisition")?, "acquisition")?;
+    let issuer = claim_id(record(lines.next(), "issuer")?, "issuer")?;
+    let device = claim_id(record(lines.next(), "device")?, "device")?;
+    let realm = claim_id(record(lines.next(), "realm")?, "realm")?;
+    let release = claim_id(record(lines.next(), "release")?, "release")?;
+    let instance = claim_id(record(lines.next(), "instance")?, "instance")?;
+    if record(lines.next(), "routing-context")? != "global" {
+        return Err(String::from("QFP routing-context claim must be global"));
+    }
+    let start = record(lines.next(), "start")?;
+    let end = record(lines.next(), "end")?;
+    if !utc_timestamp(start) || !utc_timestamp(end) || start > end {
+        return Err(String::from("invalid QFP source UTC acquisition interval"));
+    }
+    let capture_sha256 = record(lines.next(), "capture-sha256")?;
+    if capture_sha256.len() != 64
+        || capture_sha256
+            .as_bytes()
+            .iter()
+            .any(|byte| !matches!(*byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(String::from(
+            "QFP source capture-sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    if lines.next().is_some() {
+        return Err(String::from(
+            "unexpected records after QFP source capture-sha256",
+        ));
+    }
+    Ok(Claims {
+        acquisition,
+        issuer,
+        device,
+        realm,
+        release,
+        instance,
+        start,
+        end,
+        capture_sha256,
+    })
+}
+
+fn record<'a>(line: Option<&'a str>, expected: &str) -> Result<&'a str, String> {
+    match line.and_then(|text| text.split_once(' ')) {
+        Some((key, value)) if key == expected => Ok(value),
+        _ => Err(format!("expected QFP source {} record", expected)),
+    }
+}
+
+fn claim_id<'a>(text: &'a str, key: &str) -> Result<&'a str, String> {
+    if text == "-" || text.eq_ignore_ascii_case("unknown") || identifier(text).is_err() {
+        return Err(format!("invalid QFP source {} identifier", key));
+    }
+    Ok(text)
+}
+
+fn write_acquisition(report: &mut String, role: &str, source: &Acquisition<'_>) {
+    let claims = &source.claims;
+    let leaf = &source.observation;
+    let _ = writeln!(
+        report,
+        "{}-acquisition\t{}\t{}\t{}\n{}-metadata\t{}\t{}\n{}-capture\t{}\t{}\n{}-leaf\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        role,
+        claims.acquisition,
+        claims.start,
+        claims.end,
+        role,
+        source.metadata.len(),
+        digest::sha256(source.metadata.as_bytes()),
+        role,
+        source.capture.len(),
+        claims.capture_sha256,
+        role,
+        leaf.query_line,
+        leaf.node_line,
+        leaf.hw_line,
+        leaf.length_line,
+        leaf.prefix_line,
+        leaf.words[0],
+        leaf.words[1],
+        leaf.words[2],
+        leaf.words[3],
+    );
+}
