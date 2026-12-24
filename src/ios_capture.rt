@@ -91,7 +91,7 @@ pub(crate) fn classify_line<'a>(
     })
 }
 
-fn physical_byte(byte: u8) -> bool {
+pub(crate) fn physical_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b' '..=b'~')
 }
 

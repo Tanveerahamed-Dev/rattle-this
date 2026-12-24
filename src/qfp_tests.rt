@@ -1,0 +1,107 @@
+use super::{digest, qfp};
+
+const ECHO: &str = "edge_lab-1# show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\n";
+const LEAF: &str = "Gtrie Node Type: Leaf Node\nHW Content: : 000012Aa 19DEc012 bEad0304 11223344\nPrefix Length: 24\nPrefix: C6 33 64";
+
+#[test]
+fn exact_qfp_network_query_preserves_observed_lines_and_words() {
+    let capture = "\r\nedge_lab-1#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\r\n\r\n\tGtrie Node Type: Leaf Node\r\nHW Content: : 000012Aa\t19DEc012 bEad0304 11223344\r\nQPPB QoS Group valid: 0\r\nTBLF application lf handle: 17\r\nPrefix Length: 24\r\nPrefix: C6 33 64\r\nedge_lab-1#";
+    let expected = format!(
+        "rattle-qfp\t1\tios-xe-ipv4-qfp-prefix-exact\ncapture\t{}\t{}\nview\tqfp-active\nquery-scope\tipv4\tglobal\nprompt\tedge_lab-1\nquery\t2\t198.51.100.0/24\nleaf\t4\t5\t8\t9\t198.51.100.0/24\t000012Aa\t19DEc012\tbEad0304\t11223344\ndevice\tunknown\ninstance\tunknown\nacquired\tunknown\nadjacency\tunknown\ncoverage\tpartial\n",
+        capture.len(),
+        digest::sha256(capture.as_bytes()),
+    );
+    assert_eq!(qfp::inspect(capture).unwrap(), expected);
+}
+
+#[test]
+fn exact_qfp_host_query_accepts_opaque_optional_sections() {
+    let capture = "lab# show platform hardware qfp active feature cef-mpls prefix ip 203.0.113.9/32 exact\nGtrie Node Type: Leaf Node\nHW Content: : aabbccdd AABB0000 8a000000 deadbeef\nPrefix Length: 32\nPrefix: cb 00 71 09\n=== uRPF path list ===\nLoose Flag: 1\nPath list pointer: 320\n\nInterfaces: one interface token\n=== OCE ===\nOCE Type: opaque\nOutput UIDB: 23\nNext Hop Address: 192.0.2.50\nOce Chain: retained separately";
+    let report = qfp::inspect(capture).unwrap();
+    assert!(report.contains("query\t1\t203.0.113.9/32\nleaf\t2\t3\t4\t5\t203.0.113.9/32\taabbccdd\tAABB0000\t8a000000\tdeadbeef\n"));
+    assert!(report.ends_with("device\tunknown\ninstance\tunknown\nacquired\tunknown\nadjacency\tunknown\ncoverage\tpartial\n"));
+    assert!(!report.contains("192.0.2.50"));
+    assert!(
+        qfp::inspect(&format!(
+            "{}{}\n=== OCE ===\nAdj Type: opaque\n",
+            ECHO, LEAF
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn optional_qfp_metadata_requires_a_payload_after_either_delimiter() {
+    let before_length =
+        "Gtrie Node Type: Leaf Node\nHW Content: : 000012Aa 19DEc012 bEad0304 11223344\n";
+    let key = "Prefix Length: 24\nPrefix: C6 33 64\n";
+    for delimiter in [": ", ": : ", " :\t:\t"] {
+        let capture = format!(
+            "{}{}TBLF refcount{}3\n{}=== uRPF path list ===\nLoose Flag{}0\n=== OCE ===\nAdj Type{}opaque\n",
+            ECHO, before_length, delimiter, key, delimiter, delimiter,
+        );
+        let report = qfp::inspect(&capture).unwrap();
+        assert!(report.contains(
+            "leaf\t2\t3\t5\t6\t198.51.100.0/24\t000012Aa\t19DEc012\tbEad0304\t11223344\n"
+        ));
+        assert!(report.ends_with("adjacency\tunknown\ncoverage\tpartial\n"));
+    }
+    for capture in [
+        format!("{}{}TBLF refcount: :\t\n{}", ECHO, before_length, key),
+        format!("{}{}\n=== uRPF path list ===\nLoose Flag: :\n", ECHO, LEAF),
+        format!("{}{}\n=== OCE ===\nAdj Type: :\n", ECHO, LEAF),
+        format!("{}{}\n=== OCE ===\nAdj Type:\n", ECHO, LEAF),
+    ] {
+        assert!(qfp::inspect(&capture).is_err());
+    }
+}
+
+#[test]
+fn qfp_requires_one_canonical_matching_query_and_leaf() {
+    for echo in [
+        "show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact\n",
+        "edge#show pla hard qfp act feature cef-mpls prefix ip 198.51.100.0/24 exact\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/25 exact\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.1/24 exact\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/024 exact\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ip 198.51.100.0/24 exact | include Prefix\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ipv6 2001:db8::/32 exact\n",
+        "edge#show platform hardware qfp active feature cef-mpls prefix ip vrf blue 198.51.100.0/24 exact\n",
+    ] {
+        assert!(qfp::inspect(&format!("{}{}", echo, LEAF)).is_err());
+    }
+    for leaf in [
+        "Gtrie Node Type: Inner Node\nHW Content: : 00000000 00000000 00000000 00000000\nPrefix Length: 24\nPrefix: C6 33 64",
+        "Gtrie Node Type: Leaf Node\nHW Content: : 0000000g 00000000 00000000 00000000\nPrefix Length: 24\nPrefix: C6 33 64",
+        "Gtrie Node Type: Leaf Node\nHW Content: : 00000000 00000000 00000000 00000000\nPrefix Length: 32\nPrefix: C6 33 64 00",
+        "Gtrie Node Type: Leaf Node\nHW Content: : 00000000 00000000 00000000 00000000\nPrefix Length: 24\nPrefix: C6 33 64 00",
+        "Gtrie Node Type: Leaf Node\nHW Content: : 00000000 00000000 00000000 00000000\nPrefix Length: 24\nPrefix: C6 33 65",
+        "Gtrie Node Type: Leaf Node\nHW Content: : 00000000 00000000 00000000 00000000\nPrefix Length: 24\nPrefix: C6 3 64",
+    ] {
+        assert!(qfp::inspect(&format!("{}{}", ECHO, leaf)).is_err());
+    }
+}
+
+#[test]
+fn qfp_rejects_mixed_tail_paging_and_nonphysical_bytes() {
+    for suffix in [
+        "\nVRF: blue\n",
+        "\n% command denied\n",
+        "\n--More--\n",
+        "\n=== OCE ===\nEncap: opaque\n=== uRPF path list ===\n",
+        "\n=== OCE ===\n=== OCE ===\n",
+        "\n=== uRPF path list ===\n=== uRPF path list ===\n",
+        "\n=== uRPF path list ===\nAdj Type: outside OCE\n",
+        "\n=== OCE ===\nOCE Type: \t\n",
+        "\nOther-device#",
+        "\nedge_lab-1#\n=== OCE ===\n",
+        "\n\u{1b}[31medge_lab-1#\u{1b}[0m",
+        "\nedge_lab-1#\r",
+        "\n\0\n",
+        "\n=== OCE ===\nEncap: value--More--\n",
+    ] {
+        assert!(qfp::inspect(&format!("{}{}{}", ECHO, LEAF, suffix)).is_err());
+    }
+    assert!(qfp::inspect(&format!("{}{}\nedge_lab-1#\n\t\n", ECHO, LEAF)).is_ok());
+}
