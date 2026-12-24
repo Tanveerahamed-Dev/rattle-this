@@ -2,25 +2,90 @@ name: Rattle build and tests
 
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  linux:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      binding: ${{ steps.bind.outputs.binding }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check public inventory and admission policy
+        run: python3 -B engineering/check_admission.py policy
+      - name: Bind successful policy checks to this attempt
+        id: bind
+        run: python3 -B engineering/check_admission.py bind
+
+  evidence-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      binding: ${{ steps.bind.outputs.binding }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Test the receipt verifier and its negative controls
+        run: python3 -B -m unittest discover -s engineering -v
+      - name: Bind successful evidence checks to this attempt
+        id: bind
+        run: python3 -B engineering/check_admission.py bind
+
+  proof:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      binding: ${{ steps.bind.outputs.binding }}
     steps:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           persist-credentials: false
       - name: Install pinned Rattle and Bazel
         run: bash scripts/bootstrap-rattle.sh
+      - name: Check packaging rejection and replay isolation
+        run: bash scripts/test-evidence-controls.sh
+      - name: Verify the tracked dependency lock
+        run: bash scripts/check-lock.sh
       - name: Build and check proofs
-        run: .toolchain/bin/bazel build --jobs=2 //:rattle-this
+        run: .toolchain/bin/bazel build --lockfile_mode=error --jobs=2 //:rattle-this
       - name: Run Rattle tests
-        run: .toolchain/bin/bazel test --jobs=2 --test_output=errors //:rattle_this_test
+        run: .toolchain/bin/bazel test --lockfile_mode=error --jobs=2 --test_output=all //:rattle_this_test
       - name: Exercise the CLI on synthetic snapshots
         run: bash scripts/smoke.sh bazel-bin/rattle_this
+      - name: Verify the build kept the dependency lock intact
+        run: bash scripts/check-lock.sh
+      - name: Bind Linux executable to the checked candidate
+        run: bash scripts/stage-candidate.sh bazel-bin/rattle_this
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-proof-checked
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Bind successful proof and packaging to this attempt
+        id: bind
+        run: python3 -B engineering/check_admission.py bind
+
+  rattle-admission-v1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: ${{ always() }}
+    needs: [policy, evidence-checks, proof]
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Require the entire roster from this attempt
+        env:
+          RATTLE_ADMISSION_RESULTS: ${{ toJSON(needs) }}
+        run: python3 -B engineering/check_admission.py results
