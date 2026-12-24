@@ -63,7 +63,7 @@ pub fn inspect(text: &str) -> Result<String, String> {
             CaptureLine::Framing(Framing::DeviceError) => {
                 return Err(at(line, "device reported a command error"));
             }
-            CaptureLine::Framing(Framing::Command(command)) => {
+            CaptureLine::Framing(Framing::Command { text: command, .. }) => {
                 if command.is_empty() && matches!(phase, Phase::Table) {
                     finish_context(&mut report, &mut context);
                     phase = Phase::End;
@@ -86,8 +86,8 @@ pub fn inspect(text: &str) -> Result<String, String> {
                 }
                 phase = Phase::Table;
             }
-            CaptureLine::Framing(Framing::CefHeader(_)) => {
-                return Err(at(line, "unexpected CEF header in RIB capture"));
+            CaptureLine::Framing(Framing::CefHeader(_) | Framing::FpHeader(_)) => {
+                return Err(at(line, "unexpected forwarding header in RIB capture"));
             }
             CaptureLine::Blank => finish_context(&mut report, &mut context),
             CaptureLine::Pager => {

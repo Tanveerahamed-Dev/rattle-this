@@ -5,18 +5,23 @@ const MAX_LINES: usize = 16384;
 const MAX_LINE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Layout {
+pub(crate) enum Layout<'a> {
     Rib { in_legend: bool },
     Cef,
+    Fp { learned_hostname: Option<&'a str> },
 }
 
 pub(crate) enum Framing<'a> {
-    Command(&'a str),
+    Command {
+        text: &'a str,
+        hostname: Option<&'a str>,
+    },
     Scope,
     DeviceError,
     Legend(&'a str),
     Gateway(&'a str),
     CefHeader(bool),
+    FpHeader(bool),
 }
 
 pub(crate) enum CaptureLine<'a> {
@@ -45,7 +50,10 @@ pub(crate) fn check_record(line: usize, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn classify_line(raw: &str, layout: Layout) -> Result<CaptureLine<'_>, &'static str> {
+pub(crate) fn classify_line<'a>(
+    raw: &'a str,
+    layout: Layout<'_>,
+) -> Result<CaptureLine<'a>, &'static str> {
     let pager = raw.contains("--More--");
     if raw.as_bytes().iter().all(|byte| physical_byte(*byte)) {
         let text = raw.trim_ascii();
@@ -83,11 +91,12 @@ fn physical_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b' '..=b'~')
 }
 
-fn recognize_framing(text: &str, layout: Layout) -> Option<Framing<'_>> {
+fn recognize_framing<'a>(text: &'a str, layout: Layout<'_>) -> Option<Framing<'a>> {
     if text.starts_with("Routing Table:")
         || text.starts_with("IP Route Table for VRF")
         || text.starts_with("IP routing table name is")
         || (matches!(layout, Layout::Cef) && cef_scope(text))
+        || (matches!(layout, Layout::Fp { .. }) && fp_scope(text))
     {
         return Some(Framing::Scope);
     }
@@ -96,23 +105,38 @@ fn recognize_framing(text: &str, layout: Layout) -> Option<Framing<'_>> {
         || text.starts_with("Invalid input detected")
         || text.starts_with("Ambiguous command")
         || text.starts_with("Incomplete command")
-        || (matches!(layout, Layout::Cef)
+        || (matches!(layout, Layout::Cef | Layout::Fp { .. })
             && (text.starts_with("CEF not running") || text.starts_with("CEF is not running")))
     {
         return Some(Framing::DeviceError);
     }
-    if let Some(command) = prompt_command(text) {
-        return Some(Framing::Command(command));
+    if let Some((hostname, command)) = prompt_command(text) {
+        let recognized = match layout {
+            Layout::Fp { learned_hostname } => {
+                learned_hostname == Some(hostname) || show_echo(command) || !fp_prefix_arrow(text)
+            }
+            _ => true,
+        };
+        if recognized {
+            return Some(Framing::Command {
+                text: command,
+                hostname: Some(hostname),
+            });
+        }
     }
     match layout {
         Layout::Rib { .. } => rib_framing(text),
         Layout::Cef => cef_framing(text),
+        Layout::Fp { .. } => fp_framing(text),
     }
 }
 
 fn rib_framing(text: &str) -> Option<Framing<'_>> {
     if text.starts_with("show ip route") || text.starts_with("Routing entry for ") {
-        return Some(Framing::Command(text));
+        return Some(Framing::Command {
+            text,
+            hostname: None,
+        });
     }
     if let Some(legend) = text.strip_prefix("Codes:") {
         return Some(Framing::Legend(legend));
@@ -124,23 +148,33 @@ fn rib_framing(text: &str) -> Option<Framing<'_>> {
 }
 
 fn cef_scope(text: &str) -> bool {
-    let first = text.split_ascii_whitespace().next().unwrap_or("");
-    let scope_name = first.split(':').next().unwrap_or("");
-    scope_name.eq_ignore_ascii_case("VRF")
+    vrf_scope(text.split_ascii_whitespace().next().unwrap_or(""))
         || text.starts_with("Forwarding Table")
-        || text.starts_with("IPv4 CEF")
         || text.starts_with("IPv6 CEF")
-        || text.starts_with("IPv4 routes for table")
+        || ipv4_table_banner(text)
+}
+
+fn ipv4_table_banner(text: &str) -> bool {
+    text.starts_with("IPv4 CEF") || text.starts_with("IPv4 routes for table")
+}
+
+fn vrf_scope(first: &str) -> bool {
+    first
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .eq_ignore_ascii_case("VRF")
 }
 
 fn cef_framing(text: &str) -> Option<Framing<'_>> {
     let mut words = text.split_ascii_whitespace();
     let first = words.next()?;
-    if first.eq_ignore_ascii_case("show")
-        || matches!(first, "sh" | "sho")
-        || (first == "do" && words.next() == Some("show"))
-    {
-        return Some(Framing::Command(text));
+    let second = if first == "do" { words.next() } else { None };
+    if show_command(first, second) {
+        return Some(Framing::Command {
+            text,
+            hostname: None,
+        });
     }
     if first.eq_ignore_ascii_case("Prefix") || first.eq_ignore_ascii_case("Prefix:") {
         let valid = first == "Prefix"
@@ -160,14 +194,107 @@ fn cef_framing(text: &str) -> Option<Framing<'_>> {
     None
 }
 
-fn prompt_command(text: &str) -> Option<&str> {
+fn show_command(first: &str, second: Option<&str>) -> bool {
+    first.eq_ignore_ascii_case("show")
+        || matches!(first, "sh" | "sho")
+        || (first == "do" && second == Some("show"))
+}
+
+fn show_echo(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    show_command(words.next().unwrap_or(""), words.next())
+}
+
+fn fp_scope(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    let first = words.next().unwrap_or("");
+    let prefix = match first.split_once("->") {
+        Some((prefix, _)) => prefix,
+        None => first,
+    };
+    vrf_scope(first)
+        || ipv4_table_banner(text)
+        || first.eq_ignore_ascii_case("IPv6")
+        || first.eq_ignore_ascii_case("IPv6:")
+        || text.starts_with("Address Family:")
+        || ipv6_prefix(prefix)
+        || (first.eq_ignore_ascii_case("OM")
+            && words.next().unwrap_or("").eq_ignore_ascii_case("handle:"))
+}
+
+fn ipv6_prefix(text: &str) -> bool {
+    let Some((address, length)) = text.split_once('/') else {
+        return false;
+    };
+    address
+        .as_bytes()
+        .iter()
+        .filter(|byte| **byte == b':')
+        .count()
+        >= 2
+        && address
+            .as_bytes()
+            .iter()
+            .all(|byte| matches!(*byte, b'0'..=b'9' | b'A'..=b'F' | b'a'..=b'f' | b':' | b'.'))
+        && !length.is_empty()
+        && length
+            .as_bytes()
+            .iter()
+            .all(|byte| matches!(*byte, b'0'..=b'9'))
+}
+
+fn fp_prefix_arrow(text: &str) -> bool {
+    let Some((prefix, _)) = text.split_once("->") else {
+        return false;
+    };
+    let Some((address, length)) = prefix.trim_ascii().split_once('/') else {
+        return false;
+    };
+    let bytes = address.as_bytes();
+    // Only a CIDR-shaped prefix can make an arrow part of an ordinary body row.
+    matches!(bytes.first(), Some(b'0'..=b'9'))
+        && address.contains('.')
+        && bytes
+            .iter()
+            .all(|byte| matches!(*byte, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'.'))
+        && !length.is_empty()
+        && length
+            .as_bytes()
+            .iter()
+            .all(|byte| matches!(*byte, b'0'..=b'9'))
+}
+
+fn fp_framing(text: &str) -> Option<Framing<'_>> {
+    let mut words = text.split_ascii_whitespace();
+    let first = words.next()?;
+    let second = if first == "do" { words.next() } else { None };
+    if show_command(first, second) {
+        return Some(Framing::Command {
+            text,
+            hostname: None,
+        });
+    }
+    if first.eq_ignore_ascii_case("Forwarding") || first.eq_ignore_ascii_case("Forwarding:") {
+        return Some(Framing::FpHeader(text == "Forwarding Table"));
+    }
+    if first == "Prefix"
+        && words.next() == Some("Next")
+        && words.next() == Some("Hop")
+        && words.next() == Some("Interface")
+    {
+        return Some(Framing::FpHeader(false));
+    }
+    None
+}
+
+fn prompt_command(text: &str) -> Option<(&str, &str)> {
     let parts = match text.split_once('#') {
         Some((prefix, tail)) if !prefix.contains('>') => Some((prefix, tail)),
         _ => text.split_once('>'),
     };
     let (prefix, tail) = parts?;
     if prompt_hostname(prefix.as_bytes()) {
-        return Some(tail.trim_ascii());
+        return Some((prefix, tail.trim_ascii()));
     }
     None
 }

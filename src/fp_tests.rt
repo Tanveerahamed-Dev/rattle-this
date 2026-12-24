@@ -1,0 +1,166 @@
+use super::{digest, fp};
+
+const HEADER: &str = "show platform software ip fp active cef detail\nForwarding Table\n";
+
+#[test]
+fn esp_report_preserves_prefix_flags_and_handle_lines() {
+    let capture = "edge#show platform software ip fp active cef detail\r\nForwarding Table\r\n203.0.113.0/24 -> OBJ_ADJACENCY (0xFFFFFFFFFFFFFFFF), urpf: 0042\r\nPrefix Flags: Adjacency, example\r\naom id: 4294967295, HW handle: 0x00000000000000AF (created)\r\n203.0.113.0/24 -> OBJ_ADJ_DROP (18446744073709551615), urpf: 4294967295\r\nedge#";
+    let expected = format!(
+        "rattle-fp\t1\tios-xe-ipv4-esp-fp-detail\ncapture\t{}\t{}\nview\tesp-forwarding-manager\nvrf\tunknown\nentry\t3\t203.0.113.0/24\tOBJ_ADJACENCY\t0xFFFFFFFFFFFFFFFF\t0042\t4\tAdjacency, example\t5\t4294967295\t0x00000000000000AF\tcreated\nentry\t6\t203.0.113.0/24\tOBJ_ADJ_DROP\t18446744073709551615\t4294967295\t-\t-\t-\t-\t-\tunknown\ncoverage\tpartial\n",
+        capture.len(),
+        digest::sha256(capture.as_bytes()),
+    );
+    assert_eq!(fp::inspect(capture).unwrap(), expected);
+}
+
+#[test]
+fn esp_metadata_does_not_cross_breaks_or_attach_twice() {
+    let capture = format!(
+        "{}192.0.2.0/24 -> OBJ_ADJ_GLEAN (1), urpf: 4\nPrefix Flags: Glean\n\naom id: 3, HW handle: 0x1 (created)\n198.51.100.0/24 -> OBJ_LOADBALANCE (0x2), urpf: 5\naom id: 4, HW handle: 0x2 (created)\nPrefix Flags: No parent\n203.0.113.0/24 -> OBJ_ADJ_RECEIVE (3), urpf: 6\nPrefix Flags: Local\n--More--\u{8}\naom id: 5, HW handle: 0x3 (created)\n0.0.0.0/0 -> OBJ_ADJ_NOROUTE (4), urpf: 7\nPrefix Flags: Terminal\naom id: 6, HW handle: 0x4 (created)\nPrefix Flags: Second row\n",
+        HEADER,
+    );
+    let report = fp::inspect(&capture).unwrap();
+    assert!(report.contains("entry\t3\t192.0.2.0/24\tOBJ_ADJ_GLEAN\t1\t4\t4\tGlean\t-\t-\t-\tunknown\nwithheld\t6\tinvalid-or-unsupported-entry\n"));
+    assert!(report.contains("entry\t7\t198.51.100.0/24\tOBJ_LOADBALANCE\t0x2\t5\t-\t-\t-\t-\t-\tunknown\nwithheld\t8\tinvalid-or-unsupported-entry\nwithheld\t9\tinvalid-or-unsupported-entry\n"));
+    assert!(report.contains("entry\t10\t203.0.113.0/24\tOBJ_ADJ_RECEIVE\t3\t6\t11\tLocal\t-\t-\t-\tunknown\nwithheld\t12\tpagination\nwithheld\t13\tinvalid-or-unsupported-entry\n"));
+    assert!(report.contains("entry\t14\t0.0.0.0/0\tOBJ_ADJ_NOROUTE\t4\t7\t15\tTerminal\t16\t6\t0x4\tcreated\nwithheld\t17\tinvalid-or-unsupported-entry\n"));
+}
+
+#[test]
+fn esp_malformed_and_unsupported_rows_leave_evidence_visible() {
+    let capture = format!(
+        "{}192.0.2.0/24->OBJ_ADJ_DROP (0), urpf: 3\n192.0.2.0/24 -> OBJ_OTHER (0), urpf: 3\n192.0.2.1/24 -> OBJ_ADJ_DROP (0), urpf: 3\n192.0.2.0/24 -> OBJ_ADJ_DROP (18446744073709551616), urpf: 3\n192.0.2.0/24 -> OBJ_ADJ_DROP (0x10000000000000000), urpf: 3\n192.0.2.0/24 -> OBJ_ADJ_DROP (0), urpf: 4294967296\n192.0.2.0/24 -> OBJ_ADJ_DROP (0), urpf: 3\nPrefix Flags: invalid\t\naom id: 4, HW handle: 0x1 (created)\n198.51.100.0/24 -> OBJ_ADJ_DROP (1), urpf: 4\nPrefix Flags: re\u{c}ceive\naom id: 5, HW handle: 0x2 (created)\n203.0.113.0/24 -> OBJ_ADJ_DROP (2), urpf: 5\nPrefix Flags: Known\naom id: 6, HW handle: 0x0 (created)\n",
+        HEADER,
+    );
+    let report = fp::inspect(&capture).unwrap();
+    for line in 3..=8 {
+        assert!(report.contains(&format!(
+            "withheld\t{}\tinvalid-or-unsupported-entry\n",
+            line
+        )));
+    }
+    assert!(report.contains("entry\t9\t192.0.2.0/24\tOBJ_ADJ_DROP\t0\t3\t-\t-\t-\t-\t-\tunknown\nwithheld\t10\tinvalid-or-unsupported-entry\nwithheld\t11\tinvalid-or-unsupported-entry\n"));
+    assert!(report.contains("entry\t12\t198.51.100.0/24\tOBJ_ADJ_DROP\t1\t4\t-\t-\t-\t-\t-\tunknown\nwithheld\t13\tinvalid-physical-line\nwithheld\t14\tinvalid-or-unsupported-entry\n"));
+    assert!(report.ends_with("entry\t15\t203.0.113.0/24\tOBJ_ADJ_DROP\t2\t5\t16\tKnown\t-\t-\t-\tunknown\nwithheld\t17\tinvalid-or-unsupported-entry\ncoverage\tpartial\n"));
+}
+
+#[test]
+fn malformed_prefix_arrows_do_not_become_prompts() {
+    let report = fp::inspect(&format!(
+        "{}192.0.2.x/24->malformed\n192.0.2.0/24->malformed\n",
+        HEADER,
+    ))
+    .unwrap();
+    assert!(report.contains(
+        "withheld\t3\tinvalid-or-unsupported-entry\nwithheld\t4\tinvalid-or-unsupported-entry\n"
+    ));
+}
+
+#[test]
+fn fp_dotted_prompts_preserve_command_and_terminal_boundaries() {
+    let other_command = "Router#show platform software ip fp active cef detail\nForwarding Table\n192.0.2.1->show ip cef\n";
+    assert!(fp::inspect(other_command).is_err());
+    for suffix in [
+        "192.0.2.1/32->show ip cef\n",
+        "192.0.2.1/32->do show ip cef\n",
+        "192.0.2.1/32-\0>show ip cef\n",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", HEADER, suffix)).is_err());
+    }
+    let terminal = fp::inspect(&format!("{}192.0.2.1->\n\n", HEADER)).unwrap();
+    assert!(!terminal.contains("withheld\t"));
+    let displayed_echo =
+        "192.0.2.1/32->show platform software ip fp active cef detail\nForwarding Table\n";
+    assert!(fp::inspect(displayed_echo).is_ok());
+}
+
+#[test]
+fn fp_explicit_other_tables_and_ipv6_arrows_are_scope_errors() {
+    for suffix in [
+        "IPv4 routes for table default/base\n",
+        "IPv4 CEF table for VRF blue\n",
+        "IPv4 routes for\0 table default/base\n",
+        "2001:db8::/64->\n",
+        "2001:db8::/64-\0>\n",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", HEADER, suffix)).is_err());
+    }
+}
+
+const DOTTED_ECHO: &str =
+    "192.0.2.1/32->show platform software ip fp active cef detail\nForwarding Table\n";
+
+#[test]
+fn fp_matching_prompt_closes_table_before_following_rows() {
+    let report = fp::inspect(&format!("{}192.0.2.1/32->\r\n\n", DOTTED_ECHO)).unwrap();
+    assert!(report.ends_with("vrf\tunknown\ncoverage\tpartial\n"));
+    assert!(
+        fp::inspect(&format!(
+            "{}192.0.2.1/32->\n198.51.100.0/24 -> OBJ_ADJ_DROP (0), urpf: 3\n",
+            DOTTED_ECHO,
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn fp_matching_prompt_rejects_other_commands_and_damage() {
+    for suffix in [
+        "192.0.2.1/32->ping 192.0.2.1\n",
+        "192.0.2.1/32-\0>\n",
+        "\0 192.0.2.1/32->\n",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", DOTTED_ECHO, suffix)).is_err());
+    }
+}
+
+#[test]
+fn fp_bare_echo_and_different_prefix_keep_ambiguous_rows_withheld() {
+    for (header, row) in [
+        (HEADER, "192.0.2.1/32->malformed\n"),
+        (DOTTED_ECHO, "192.0.2.2/32->malformed\n"),
+    ] {
+        let report = fp::inspect(&format!(
+            "{}{}198.51.100.0/24 -> OBJ_ADJ_DROP (0), urpf: 3\n",
+            header, row
+        ))
+        .unwrap();
+        assert!(report.contains("withheld\t3\tinvalid-or-unsupported-entry\nentry\t4\t"));
+    }
+}
+
+#[test]
+fn esp_scope_and_structural_framing_fail_closed() {
+    for invalid in [
+        "Forwarding Table\n",
+        "show platform software ip rp active cef detail\nForwarding Table\n",
+        "show platform software ip fp active cef summary\nForwarding Table\n",
+        "show platform software ip fp active cef detail | include Default\nForwarding Table\n",
+        "show platform software ip fp active cef detail\nForwarding Table Summary\n",
+        "show platform software ip fp active cef detail\n--More--\nForwarding Table\n",
+        "show platform software ip fp active cef detail\nForwarding\0 Table\n",
+        "lab\0#show platform software ip fp active cef detail\nForwarding Table\n",
+    ] {
+        assert!(fp::inspect(invalid).is_err());
+    }
+    for suffix in [
+        "OM handle: 0xd00d\n",
+        "O\u{c}M handle: 0xd00d\n",
+        "VRF blue\n",
+        "IPv6 Forwarding Table\n",
+        "2001:db8::/32 -> OBJ_ADJ_DROP (0), urpf: 3\n",
+        "Forwarding Table\n",
+        "Prefix Next Hop Interface\n",
+        "% command failed\n",
+        "show ip cef\n",
+        "lab#\nnot blank\n",
+        "\0 lab#",
+    ] {
+        assert!(fp::inspect(&format!("{}{}", HEADER, suffix)).is_err());
+    }
+    assert!(
+        fp::inspect(&format!("\n{}\nlab>\n\n", HEADER))
+            .unwrap()
+            .ends_with("view\tesp-forwarding-manager\nvrf\tunknown\ncoverage\tpartial\n")
+    );
+}
