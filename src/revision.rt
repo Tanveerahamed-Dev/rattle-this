@@ -1,0 +1,52 @@
+use super::{digest, ingest};
+use super::model::Snapshot;
+
+pub const ROLES: [&str; 3] = ["baseline", "proposed", "observed"];
+
+pub struct Revision {
+    pub snapshot: Snapshot,
+    pub digest: String,
+}
+
+impl Revision {
+    pub fn parse(text: &str) -> Result<Revision, String> {
+        let snapshot = ingest::parse_snapshot(text)?;
+        if snapshot.namespace.is_none() {
+            return Err(String::from("reconciliation requires version 2 snapshots"));
+        }
+        Ok(Revision { snapshot, digest: digest::sha256(text.as_bytes()) })
+    }
+}
+
+pub fn verify_plan(plan: &str, revisions: &[Revision; 3], targets_digest: &str) -> Result<(), String> {
+    let mut lines = plan.lines();
+    if lines.next() != Some("rattle-replay 1") {
+        return Err(String::from("expected rattle-replay 1"));
+    }
+    for index in 0..3 {
+        verify_entry(lines.next(), ROLES[index], revisions[index].digest.as_str())?;
+    }
+    verify_entry(lines.next(), "targets", targets_digest)?;
+    if lines.next().is_some() {
+        return Err(String::from("unexpected lines after replay targets"));
+    }
+    Ok(())
+}
+
+fn verify_entry(line: Option<&str>, role: &str, actual: &str) -> Result<(), String> {
+    let text = line.ok_or_else(|| format!("missing replay entry for {}", role))?;
+    let mut fields = text.split(' ');
+    if fields.next() != Some(role) {
+        return Err(format!("expected replay entry for {}", role));
+    }
+    let expected = fields.next().ok_or_else(|| format!("missing replay digest for {}", role))?;
+    if expected.len() != 64 || fields.next().is_some() ||
+        expected.as_bytes().iter().any(|byte| !matches!(*byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!("invalid replay digest for {}", role));
+    }
+    if expected != actual {
+        return Err(format!("replay digest mismatch for {}", role));
+    }
+    Ok(())
+}

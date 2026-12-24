@@ -51,3 +51,4 @@ done <<< "$notice_files"
 )
 bash scripts/record-case.sh candidate/campus-case candidate/rattle-this \
     fixtures/campus-before.snapshot fixtures/campus-after.snapshot fixtures/campus.targets
+bash scripts/smoke-reconciliation.sh candidate/rattle-this candidate/reconciliation-case

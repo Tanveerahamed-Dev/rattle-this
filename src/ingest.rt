@@ -19,10 +19,15 @@ pub fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
             continue;
         }
         if !has_header {
-            if fields.len() != 3 || fields[0] != "rattle-snapshot" || fields[1] != "1" {
-                return Err(at(line, "expected rattle-snapshot 1 NAME"));
+            let (name, namespace) = match fields.as_slice() {
+                ["rattle-snapshot", "1", name] => (*name, None),
+                ["rattle-snapshot", "2", name, namespace] => (*name, Some(*namespace)),
+                _ => return Err(at(line, "expected rattle-snapshot 1 NAME or rattle-snapshot 2 NAME NAMESPACE")),
+            };
+            snapshot.name = identifier(name).map_err(|message| at(line, message))?;
+            if let Some(namespace) = namespace {
+                snapshot.namespace = Some(identifier(namespace).map_err(|message| at(line, message))?);
             }
-            snapshot.name = identifier(fields[2]).map_err(|message| at(line, message))?;
             has_header = true;
             continue;
         }
@@ -35,7 +40,7 @@ pub fn parse_snapshot(text: &str) -> Result<Snapshot, String> {
     }
 
     if !has_header {
-        return Err(at(1, "expected rattle-snapshot 1 NAME"));
+        return Err(at(1, "expected rattle-snapshot 1 NAME or rattle-snapshot 2 NAME NAMESPACE"));
     }
     validate_snapshot_nodes(&snapshot)?;
     Ok(snapshot)
@@ -129,15 +134,13 @@ fn add_snapshot_record(
             let address = ipv4(fields[2])?;
             let node = identifier(fields[3])?;
             let vrf = identifier(fields[4])?;
-            if snapshot.endpoints.iter().any(|endpoint| endpoint.name == name) {
-                return Err("duplicate endpoint identifier");
-            }
-            if snapshot
-                .endpoints
-                .iter()
-                .any(|endpoint| endpoint.address == address && endpoint.vrf == vrf)
-            {
-                return Err("duplicate endpoint address in VRF");
+            if snapshot.namespace.is_none() {
+                if snapshot.endpoints.iter().any(|endpoint| endpoint.name == name) {
+                    return Err("duplicate endpoint identifier");
+                }
+                if snapshot.endpoints.iter().any(|endpoint| endpoint.address == address && endpoint.vrf == vrf) {
+                    return Err("duplicate endpoint address in VRF");
+                }
             }
             snapshot.endpoints.push(Endpoint {
                 name,
@@ -146,6 +149,13 @@ fn add_snapshot_record(
                 vrf,
                 line,
             });
+        }
+        "endpoint-inventory" if snapshot.namespace.is_some() => {
+            expect_fields(fields, 1)?;
+            if snapshot.endpoint_inventory_line.is_some() {
+                return Err("duplicate endpoint inventory declaration");
+            }
+            snapshot.endpoint_inventory_line = Some(line);
         }
         "routes" => {
             expect_fields(fields, 3)?;

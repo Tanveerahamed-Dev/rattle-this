@@ -1,5 +1,4 @@
 /bazel-*
 /.toolchain/
-/MODULE.bazel.lock
 /rattle-this-bin
 /candidate/
