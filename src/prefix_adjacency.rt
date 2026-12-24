@@ -2,25 +2,48 @@ use std::fmt::Write;
 
 use super::adjacency::{read_pair, source, write_claims, write_pair, write_source};
 use super::adjacency_capture::{
-    EspHandle, Field, Reader, esp_handle, positive_index, same_words, u32_value,
+    Field, Reader, esp_handle, nil_handle, positive_index, same_words, u32_value,
 };
 use super::ios_capture::{at, canonical_prefix};
 
 const COMMAND: &str = "show platform software ip fp active cef prefix ";
+const F0_COMMAND: &str = "show platform software ip switch active f0 cef prefix ";
 
-struct Object<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Layout {
+    Direct,
+    F0Loadbalance,
+    EspLoadbalance,
+}
+
+impl Layout {
+    fn object(self) -> &'static str {
+        match self {
+            Self::Direct => "OBJ_ADJACENCY",
+            _ => "OBJ_LOADBALANCE",
+        }
+    }
+}
+
+pub(crate) struct Object<'a> {
     id: &'a str,
-    number: u64,
+    pub(crate) number: u64,
     urpf: &'a str,
 }
 
-struct PrefixObservation<'a> {
-    hostname: &'a str,
-    query: Field<&'a str>,
-    object: Field<Object<'a>>,
+struct PrefixHandle<'a> {
+    aom: &'a str,
+    token: &'a str,
+}
+
+pub(crate) struct PrefixObservation<'a> {
+    layout: Layout,
+    pub(crate) hostname: &'a str,
+    pub(crate) query: Field<&'a str>,
+    pub(crate) object: Field<Object<'a>>,
     connected: Option<Field<&'a str>>,
     flags: Field<&'static str>,
-    handle: Field<EspHandle<'a>>,
+    handle: Field<PrefixHandle<'a>>,
     qppb: Option<Field<&'a str>>,
 }
 
@@ -59,7 +82,8 @@ pub(crate) fn correlate(
             "prefix acquisition must end before ESP acquisition starts",
         ));
     }
-    let prefix = parse_prefix(prefix_capture).map_err(|error| format!("prefix: {}", error))?;
+    let prefix = parse_prefix(prefix_capture, Layout::Direct)
+        .map_err(|error| format!("prefix: {}", error))?;
     if prefix.hostname != pair.esp.hostname {
         return Err(String::from(
             "prefix and adjacency capture prompt labels differ",
@@ -83,18 +107,22 @@ pub(crate) fn correlate(
     );
     write_claims(&mut report, &pair);
     write_source(&mut report, "prefix", &prefix_source);
-    write_prefix(&mut report, &prefix);
+    write_evidence(&mut report, &prefix);
+    report.push_str("prefix-join\tadjacency-id\n");
     write_pair(&mut report, &pair);
     Ok(report)
 }
 
-fn parse_prefix(capture: &str) -> Result<PrefixObservation<'_>, String> {
+pub(crate) fn parse_prefix(capture: &str, layout: Layout) -> Result<PrefixObservation<'_>, String> {
     let mut reader = Reader::new(capture)?;
     let (hostname, echo) = reader.echo()?;
-    let invalid_echo = "expected canonical IPv4 ESP prefix detail echo";
+    let (command, invalid_echo) = match layout {
+        Layout::F0Loadbalance => (F0_COMMAND, "expected canonical IPv4 F0 prefix detail echo"),
+        _ => (COMMAND, "expected canonical IPv4 ESP prefix detail echo"),
+    };
     let cidr = echo
         .value
-        .strip_prefix(COMMAND)
+        .strip_prefix(command)
         .and_then(|text| text.strip_suffix(" detail"))
         .ok_or_else(|| at(echo.line, invalid_echo))?;
     if !canonical_prefix(cidr) {
@@ -104,15 +132,25 @@ fn parse_prefix(capture: &str) -> Result<PrefixObservation<'_>, String> {
     if !same_words(heading.text(), "Forwarding Table") {
         return Err(at(heading.line, "expected Forwarding Table heading"));
     }
-    let entry = reader.next("direct prefix object")?;
-    let value = parse_object(entry.text(), cidr).ok_or_else(|| {
-        at(
-            entry.line,
+    let (object, invalid_object) = match layout {
+        Layout::Direct => (
+            "direct prefix object",
             "expected the queried direct OBJ_ADJACENCY prefix",
-        )
-    })?;
+        ),
+        _ => (
+            "load-balanced prefix object",
+            "expected the queried OBJ_LOADBALANCE prefix",
+        ),
+    };
+    let entry = reader.next(object)?;
+    let value = parse_object(entry.text(), cidr, layout.object())
+        .ok_or_else(|| at(entry.line, invalid_object))?;
     let mut previous = entry.line;
-    let connected = reader.optional_esp_field("Connected Interface:");
+    let connected = if matches!(layout, Layout::Direct) {
+        reader.optional_esp_field("Connected Interface:")
+    } else {
+        None
+    };
     if let Some(field) = &connected {
         require_adjacent(previous, field.line)?;
         if u32_value(field.value).unwrap_or(0) == 0 {
@@ -122,11 +160,11 @@ fn parse_prefix(capture: &str) -> Result<PrefixObservation<'_>, String> {
     }
     let flags = reader.esp_field("Prefix Flags:")?;
     require_adjacent(previous, flags.line)?;
-    let flags_value = prefix_flags(flags.value, cidr.ends_with("/0"))
+    let flags_value = prefix_flags(flags.value, cidr.ends_with("/0"), layout)
         .ok_or_else(|| at(flags.line, "unsupported prefix flags"))?;
     let handle = reader.esp_field("aom id:")?;
     require_adjacent(flags.line, handle.line)?;
-    let handle_value = parse_handle(handle.value)
+    let handle_value = parse_handle(handle.value, layout)
         .ok_or_else(|| at(handle.line, "invalid created prefix hardware handle"))?;
     let qppb = reader.optional_esp_field("QPPB precedence:");
     if let Some(field) = &qppb {
@@ -136,6 +174,7 @@ fn parse_prefix(capture: &str) -> Result<PrefixObservation<'_>, String> {
     }
     reader.finish(hostname)?;
     Ok(PrefixObservation {
+        layout,
         hostname,
         query: Field {
             line: echo.line,
@@ -158,13 +197,13 @@ fn parse_prefix(capture: &str) -> Result<PrefixObservation<'_>, String> {
     })
 }
 
-fn parse_object<'a>(text: &'a str, cidr: &str) -> Option<Object<'a>> {
+fn parse_object<'a>(text: &'a str, cidr: &str, object: &str) -> Option<Object<'a>> {
     let (entry, urpf) = text.split_once(':')?;
     let fields: Vec<&str> = entry.split_ascii_whitespace().collect();
-    let [key, "->", "OBJ_ADJACENCY", id, "urpf"] = fields.as_slice() else {
+    let [key, "->", kind, id, "urpf"] = fields.as_slice() else {
         return None;
     };
-    if *key != cidr {
+    if *key != cidr || *kind != object {
         return None;
     }
     let id = id.strip_prefix('(')?.strip_suffix("),")?;
@@ -174,22 +213,36 @@ fn parse_object<'a>(text: &'a str, cidr: &str) -> Option<Object<'a>> {
     Some(Object { id, number, urpf })
 }
 
-fn parse_handle(text: &str) -> Option<EspHandle<'_>> {
+fn parse_handle(text: &str, layout: Layout) -> Option<PrefixHandle<'_>> {
     let (aom, _) = text.split_once(',')?;
     if aom != aom.trim_ascii() {
         return None;
     }
-    esp_handle(text)
+    if matches!(layout, Layout::F0Loadbalance) {
+        return Some(PrefixHandle {
+            aom: nil_handle(text, true)?,
+            token: "(nil)",
+        });
+    }
+    let handle = esp_handle(text)?;
+    Some(PrefixHandle {
+        aom: handle.aom,
+        token: handle.token,
+    })
 }
 
-fn prefix_flags(text: &str, default: bool) -> Option<&'static str> {
-    for flags in ["unknown", "Directly L2 attached"] {
+fn prefix_flags(text: &str, default: bool, layout: Layout) -> Option<&'static str> {
+    let (flag, default_flag) = match layout {
+        Layout::Direct => ("Directly L2 attached", "Default, Directly L2 attached"),
+        _ => ("Multipath", "Default, Multipath"),
+    };
+    for flags in ["unknown", flag] {
         if same_words(text, flags) {
             return Some(flags);
         }
     }
     if default {
-        for flags in ["Default", "Default, Directly L2 attached"] {
+        for flags in ["Default", default_flag] {
             if same_words(text, flags) {
                 return Some(flags);
             }
@@ -208,22 +261,25 @@ fn require_adjacent(previous: usize, line: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn write_prefix(report: &mut String, prefix: &PrefixObservation<'_>) {
+pub(crate) fn write_evidence(report: &mut String, prefix: &PrefixObservation<'_>) {
     let _ = writeln!(
         report,
-        "prefix-query\t{}\t{}\nprefix-object\t{}\t{}\tOBJ_ADJACENCY\t{}\t{}",
+        "prefix-query\t{}\t{}\nprefix-object\t{}\t{}\t{}\t{}\t{}",
         prefix.query.line,
         prefix.query.value,
         prefix.object.line,
         prefix.query.value,
+        prefix.layout.object(),
         prefix.object.value.id,
         prefix.object.value.urpf,
     );
-    write_optional(
-        report,
-        "prefix-connected-interface",
-        prefix.connected.as_ref(),
-    );
+    if matches!(prefix.layout, Layout::Direct) {
+        write_optional(
+            report,
+            "prefix-connected-interface",
+            prefix.connected.as_ref(),
+        );
+    }
     let _ = writeln!(
         report,
         "prefix-flags\t{}\t{}\nprefix-handle\t{}\t{}\t{}\tcreated",
@@ -234,7 +290,6 @@ fn write_prefix(report: &mut String, prefix: &PrefixObservation<'_>) {
         prefix.handle.value.token,
     );
     write_optional(report, "prefix-qppb", prefix.qppb.as_ref());
-    report.push_str("prefix-join\tadjacency-id\n");
 }
 
 fn write_optional(report: &mut String, label: &str, field: Option<&Field<&str>>) {

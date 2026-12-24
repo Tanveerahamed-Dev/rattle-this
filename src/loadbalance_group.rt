@@ -1,0 +1,349 @@
+use std::fmt::Write;
+
+use super::adjacency_capture::{Field, Reader, field_value, nil_handle, positive_index, u32_value};
+use super::fp::unsigned;
+use super::ios_capture::at;
+use super::qfp::{Record, physical_records};
+
+const LOADINFO: &str = "show platform software loadinfo switch active f0 index ";
+const MIN_MEMBERS: u32 = 2;
+const MAX_MEMBERS: u32 = 8;
+
+pub(crate) struct Member<'a> {
+    pub(crate) id: u64,
+    pub(crate) raw: &'a str,
+    pub(crate) line: usize,
+    pub(crate) slots: Option<usize>,
+}
+
+struct Loadinfo<'a> {
+    query: Field<&'a str>,
+    inventory: Field<&'a str>,
+    index: Field<&'a str>,
+    count: &'a str,
+    buckets: &'a str,
+    factor: Field<&'a str>,
+    types_line: usize,
+    ids_line: usize,
+    hash: Field<Vec<&'a str>>,
+    colors: Field<Vec<&'a str>>,
+    handle: Field<&'a str>,
+}
+
+struct Roster<'a> {
+    prefix: &'a str,
+    digest: &'a str,
+    group: &'a str,
+    count: &'a str,
+}
+
+enum Detail<'a> {
+    Loadinfo(Loadinfo<'a>),
+    Roster(Roster<'a>),
+}
+
+pub(crate) struct Group<'a> {
+    pub(crate) number: u64,
+    pub(crate) hostname: Option<&'a str>,
+    pub(crate) members: Vec<Member<'a>>,
+    detail: Detail<'a>,
+}
+
+pub(crate) fn loadinfo(capture: &str) -> Result<Group<'_>, String> {
+    let mut reader = Reader::new(capture)?;
+    let (hostname, echo) = reader.echo()?;
+    let query = echo
+        .value
+        .strip_prefix(LOADINFO)
+        .ok_or_else(|| at(echo.line, "expected Catalyst F0 loadinfo query"))?;
+    let query_number =
+        positive_index(query).ok_or_else(|| at(echo.line, "invalid loadinfo query ID"))?;
+    let inventory = reader.esp_field("Number of loadinfo objects:")?;
+    if u32_value(inventory.value).unwrap_or(0) == 0 {
+        return Err(at(inventory.line, "invalid loadinfo inventory count"));
+    }
+    let row = reader.esp_field("Index:")?;
+    let (group, count_text, buckets_text) =
+        index_fields(row.value).ok_or_else(|| at(row.line, "invalid loadinfo index fields"))?;
+    let number = positive_index(group).ok_or_else(|| at(row.line, "invalid loadinfo group ID"))?;
+    if query_number != number {
+        return Err(at(row.line, "loadinfo group ID differs from its query"));
+    }
+    let count =
+        member_count(count_text).ok_or_else(|| at(row.line, "invalid loadinfo path count"))?;
+    let buckets = u32_value(buckets_text)
+        .ok_or_else(|| at(row.line, "invalid loadinfo bucket count"))? as usize;
+    if buckets < count || buckets > 256 {
+        return Err(at(
+            row.line,
+            "loadinfo bucket count outside supported limits",
+        ));
+    }
+
+    let factor = reader.esp_field("Anti-polarising Factor:")?;
+    expect_next(row.line, factor.line)?;
+    let valid = match factor.value.strip_prefix("0x") {
+        Some(digits) => valid_factor(digits),
+        None => false,
+    };
+    if !valid {
+        return Err(at(factor.line, "invalid loadinfo anti-polarising factor"));
+    }
+    let types = reader.esp_field("Next Object Type:")?;
+    expect_next(factor.line, types.line)?;
+    let type_fields = csv_fields(&types, count)?;
+    if type_fields.iter().any(|kind| *kind != "OBJ_ADJACENCY") {
+        return Err(at(types.line, "loadinfo requires direct adjacency types"));
+    }
+    let ids = reader.esp_field("Next obj handle:")?;
+    expect_next(types.line, ids.line)?;
+    let mut members = Vec::new();
+    for raw in csv_fields(&ids, count)? {
+        add_member(&mut members, ids.line, raw)?;
+    }
+    let hash_field = reader.esp_field("Hash Buckets:")?;
+    expect_next(ids.line, hash_field.line)?;
+    let hash = csv_fields(&hash_field, buckets)?;
+    let mut slots = [0usize; 8];
+    for raw in &hash {
+        let ordinal = u32_value(raw)
+            .ok_or_else(|| at(hash_field.line, "invalid hash bucket ordinal"))?
+            as usize;
+        if ordinal >= count {
+            return Err(at(
+                hash_field.line,
+                "hash bucket refers to an unknown path ordinal",
+            ));
+        }
+        slots[ordinal] += 1;
+    }
+    for (ordinal, member) in members.iter_mut().enumerate() {
+        if slots[ordinal] == 0 {
+            return Err(at(hash_field.line, "hash buckets omit a declared path"));
+        }
+        member.slots = Some(slots[ordinal]);
+    }
+    let color_field = reader.esp_field("Color Buckets Map:")?;
+    expect_next(hash_field.line, color_field.line)?;
+    let colors = csv_fields(&color_field, buckets)?;
+    if colors.iter().any(|color| *color != "0") {
+        return Err(at(color_field.line, "unsupported color bucket map"));
+    }
+    let handle_field = reader.esp_field("aom id:")?;
+    expect_next(color_field.line, handle_field.line)?;
+    let aom = nil_handle(handle_field.value, false)
+        .ok_or_else(|| at(handle_field.line, "expected loadinfo nil hardware handle"))?;
+    reader.finish(hostname)?;
+
+    Ok(Group {
+        number,
+        hostname: Some(hostname),
+        members,
+        detail: Detail::Loadinfo(Loadinfo {
+            query: Field {
+                line: echo.line,
+                value: query,
+            },
+            inventory,
+            index: Field {
+                line: row.line,
+                value: group,
+            },
+            count: count_text,
+            buckets: buckets_text,
+            factor,
+            types_line: types.line,
+            ids_line: ids.line,
+            hash: Field {
+                line: hash_field.line,
+                value: hash,
+            },
+            colors: Field {
+                line: color_field.line,
+                value: colors,
+            },
+            handle: Field {
+                line: handle_field.line,
+                value: aom,
+            },
+        }),
+    })
+}
+
+pub(crate) fn roster<'a>(
+    capture: &'a str,
+    cidr: &str,
+    prefix_digest: &str,
+) -> Result<Group<'a>, String> {
+    let records = physical_records(
+        capture,
+        "invalid physical roster line",
+        "paging is not permitted in an operator roster",
+    )?;
+    if records.len() != capture.lines().count() {
+        return Err(String::from("operator roster cannot contain blank records"));
+    }
+    if records.first().map(|row| row.raw) != Some("rattle-loadbalance-roster 1") {
+        return Err(String::from("expected rattle-loadbalance-roster 1"));
+    }
+    let prefix = roster_value(records.get(1), "prefix ")?;
+    let digest = roster_value(records.get(2), "prefix-sha256 ")?;
+    if prefix != cidr || digest != prefix_digest {
+        return Err(String::from(
+            "operator roster does not bind the exact prefix capture",
+        ));
+    }
+    let group = roster_value(records.get(3), "group ")?;
+    let number = positive_index(group).ok_or_else(|| at(4, "invalid operator roster group ID"))?;
+    let count_text = roster_value(records.get(4), "members ")?;
+    let count =
+        member_count(count_text).ok_or_else(|| at(5, "invalid operator roster member count"))?;
+    if records.len() != 5 + count {
+        return Err(String::from(
+            "operator roster record count differs from its member count",
+        ));
+    }
+    let mut members = Vec::new();
+    for record in records.into_iter().skip(5) {
+        let raw = roster_value(Some(&record), "member OBJ_ADJACENCY ")?;
+        add_member(&mut members, record.line, raw)?;
+    }
+    Ok(Group {
+        number,
+        hostname: None,
+        members,
+        detail: Detail::Roster(Roster {
+            prefix,
+            digest,
+            group,
+            count: count_text,
+        }),
+    })
+}
+
+pub(crate) fn write_detail(report: &mut String, group: &Group<'_>) {
+    match &group.detail {
+        Detail::Loadinfo(info) => {
+            let ids: Vec<&str> = group.members.iter().map(|member| member.raw).collect();
+            let _ = writeln!(
+                report,
+                "loadinfo-query\t{}\t{}\nloadinfo-inventory\t{}\t{}\nloadinfo-index\t{}\t{}\t{}\t{}\nloadinfo-factor\t{}\t{}\nloadinfo-types\t{}\tOBJ_ADJACENCY\nloadinfo-members\t{}\t{}\nhash-buckets\t{}\t{}\ncolor-buckets\t{}\t{}\nloadinfo-handle\t{}\t{}\t(nil)",
+                info.query.line,
+                info.query.value,
+                info.inventory.line,
+                info.inventory.value,
+                info.index.line,
+                info.index.value,
+                info.count,
+                info.buckets,
+                info.factor.line,
+                info.factor.value,
+                info.types_line,
+                info.ids_line,
+                csv(&ids),
+                info.hash.line,
+                csv(&info.hash.value),
+                info.colors.line,
+                csv(&info.colors.value),
+                info.handle.line,
+                info.handle.value,
+            );
+        }
+        Detail::Roster(info) => {
+            let _ = writeln!(
+                report,
+                "roster-prefix\t2\t{}\nroster-prefix-sha256\t3\t{}\nroster-group\t4\t{}\nroster-members\t5\t{}\nhash-buckets\tunknown",
+                info.prefix, info.digest, info.group, info.count,
+            );
+        }
+    }
+}
+
+fn roster_value<'a>(record: Option<&Record<'a>>, label: &str) -> Result<&'a str, String> {
+    let record =
+        record.ok_or_else(|| format!("missing operator roster {}", label.trim_ascii_end()))?;
+    record.raw.strip_prefix(label).ok_or_else(|| {
+        at(
+            record.line,
+            &format!("expected operator roster {}", label.trim_ascii_end()),
+        )
+    })
+}
+
+fn member_count(text: &str) -> Option<usize> {
+    let number = u32_value(text)?;
+    if number < MIN_MEMBERS || number > MAX_MEMBERS {
+        return None;
+    }
+    Some(number as usize)
+}
+
+fn add_member<'a>(members: &mut Vec<Member<'a>>, line: usize, raw: &'a str) -> Result<(), String> {
+    let id = positive_index(raw).ok_or_else(|| at(line, "invalid direct member ID"))?;
+    if members.iter().any(|member| member.id == id) {
+        return Err(at(line, "duplicate numeric member ID"));
+    }
+    members.push(Member {
+        id,
+        raw,
+        line,
+        slots: None,
+    });
+    Ok(())
+}
+
+fn index_fields(text: &str) -> Option<(&str, &str, &str)> {
+    let mut fields = text.split(',');
+    let group = fields.next()?.trim_ascii();
+    if field_value(fields.next()?, "Flags", false)? != "unknown"
+        || !field_value(fields.next()?, "Hash Algorithm", false)?.is_empty()
+    {
+        return None;
+    }
+    let paths = field_value(fields.next()?, "Number of Paths", false)?;
+    let buckets = field_value(fields.next()?, "Number of buckets", false)?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some((group, paths, buckets))
+}
+
+fn valid_factor(digits: &str) -> bool {
+    digits.len() <= 8 && unsigned(digits, 16).is_some()
+}
+
+fn csv_fields<'a>(field: &Field<&'a str>, count: usize) -> Result<Vec<&'a str>, String> {
+    let values: Vec<&str> = field
+        .value
+        .split(',')
+        .map(|value| value.trim_ascii())
+        .collect();
+    if values.len() != count || values.iter().any(|value| value.is_empty()) {
+        return Err(at(
+            field.line,
+            "invalid loadinfo comma-delimited field count",
+        ));
+    }
+    Ok(values)
+}
+
+fn csv(fields: &[&str]) -> String {
+    let mut text = String::new();
+    for (index, field) in fields.iter().enumerate() {
+        if index != 0 {
+            text.push(',');
+        }
+        text.push_str(field);
+    }
+    text
+}
+
+fn expect_next(previous: usize, line: usize) -> Result<(), String> {
+    if line != previous + 1 {
+        return Err(at(
+            line,
+            "loadinfo index through handle must be physically contiguous",
+        ));
+    }
+    Ok(())
+}

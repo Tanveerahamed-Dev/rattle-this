@@ -1,0 +1,9 @@
+branch-router#show platform software adjacency fp active index 0x0035
+Number of adjacency objects: 9
+Adjacency id: 0x35 (53)
+Interface: GigabitEthernet0/0/1, IF index: 41, Link Type: MCP_LINK_IP
+Encap: 02:0:0:0:0:11:02:0:0:0:0:22:08:0
+Encap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500
+Nexthop addr: 192.0.2.7
+aom id: 7, HW handle: 0x0101 (created)
+branch-router#

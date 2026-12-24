@@ -1,0 +1,6 @@
+branch-router#show platform software ip fp active cef prefix 203.0.113.0/24 detail
+Forwarding Table
+203.0.113.0/24 -> OBJ_LOADBALANCE (0x65), urpf: 22
+Prefix Flags: Multipath
+aom id: 41, HW handle: 0xA012 (created)
+branch-router#

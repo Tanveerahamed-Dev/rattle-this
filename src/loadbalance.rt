@@ -1,0 +1,299 @@
+use std::fmt::Write;
+
+use super::adjacency::{
+    Source, normalized_encap, read_pair, source, write_context, write_pair_observations,
+    write_source,
+};
+use super::adjacency_capture::{F0, f0};
+use super::loadbalance_group::{Group, loadinfo, roster, write_detail};
+use super::prefix_adjacency::{Layout, parse_prefix, write_evidence};
+use super::read_input;
+
+#[derive(Clone, Copy)]
+enum Profile {
+    CatalystF0,
+    EspQfp,
+}
+
+impl Profile {
+    fn width(self) -> usize {
+        match self {
+            Self::CatalystF0 => 2,
+            Self::EspQfp => 4,
+        }
+    }
+
+    fn layout(self) -> Layout {
+        match self {
+            Self::CatalystF0 => Layout::F0Loadbalance,
+            Self::EspQfp => Layout::EspLoadbalance,
+        }
+    }
+
+    fn group_role(self) -> &'static str {
+        match self {
+            Self::CatalystF0 => "loadinfo",
+            Self::EspQfp => "roster",
+        }
+    }
+
+    fn membership_source(self) -> &'static str {
+        match self {
+            Self::CatalystF0 => "reported-loadinfo",
+            Self::EspQfp => "operator-roster",
+        }
+    }
+}
+
+struct Basis<'a> {
+    prefix: &'a Source<'a>,
+    group: &'a Source<'a>,
+    hostname: &'a str,
+}
+
+struct Resolution {
+    acquisitions: Vec<String>,
+    esp_handles: Vec<u64>,
+    members: Vec<Option<String>>,
+}
+
+pub(crate) fn resolve(profile_name: &str, paths: &[String]) -> Result<String, String> {
+    let profile = match profile_name {
+        "catalyst-f0" => Profile::CatalystF0,
+        "esp-qfp" => Profile::EspQfp,
+        _ => {
+            return Err(String::from(
+                "expected loadbalance profile catalyst-f0 or esp-qfp",
+            ));
+        }
+    };
+    let width = profile.width();
+    if paths.len() < 4 + 2 * width || paths.len() > 4 + 8 * width || (paths.len() - 4) % width != 0
+    {
+        return Err(String::from(
+            "loadbalance requires prefix and group inputs plus two through eight complete member bundles",
+        ));
+    }
+    let count = (paths.len() - 4) / width;
+    let prefix_metadata = read_input(&paths[0])?;
+    let prefix_capture = read_input(&paths[1])?;
+    let group_metadata = read_input(&paths[2])?;
+    let group_capture = read_input(&paths[3])?;
+    let first = source("prefix", &prefix_metadata, &prefix_capture)
+        .map_err(|error| format!("prefix: {}", error))?;
+    let group_source = source(profile.group_role(), &group_metadata, &group_capture)
+        .map_err(|error| format!("{}: {}", profile.group_role(), error))?;
+    check_context(&first, &group_source)?;
+    if first.claims.end >= group_source.claims.start {
+        return Err(String::from(
+            "prefix acquisition must end before group acquisition starts",
+        ));
+    }
+    let prefix = parse_prefix(&prefix_capture, profile.layout())
+        .map_err(|error| format!("prefix: {}", error))?;
+    let group = match profile {
+        Profile::CatalystF0 => loadinfo(&group_capture),
+        Profile::EspQfp => roster(
+            &group_capture,
+            prefix.query.value,
+            first.claims.capture_sha256,
+        ),
+    }
+    .map_err(|error| format!("{}: {}", profile.group_role(), error))?;
+    if group.number != prefix.object.value.number {
+        return Err(String::from(
+            "group ID differs from the prefix loadbalance object ID",
+        ));
+    }
+    if let Some(hostname) = group.hostname {
+        check_prompt(prefix.hostname, hostname)?;
+    }
+    if group.members.len() != count {
+        return Err(String::from(
+            "supplied member bundle count differs from the declared roster",
+        ));
+    }
+
+    let basis = Basis {
+        prefix: &first,
+        group: &group_source,
+        hostname: prefix.hostname,
+    };
+    let mut state = Resolution {
+        acquisitions: Vec::new(),
+        esp_handles: Vec::new(),
+        members: (0..count).map(|_| None).collect(),
+    };
+    state.add_acquisition(first.claims.acquisition)?;
+    state.add_acquisition(group_source.claims.acquisition)?;
+    for bundle in paths[4..].chunks(width) {
+        match profile {
+            Profile::CatalystF0 => resolve_f0(bundle, &basis, &group, &mut state)?,
+            Profile::EspQfp => resolve_router(bundle, &basis, &group, &mut state)?,
+        }
+    }
+    if state.members.iter().any(|entry| entry.is_none()) {
+        return Err(String::from(
+            "loadbalance roster is missing resolved members",
+        ));
+    }
+    let mut report = format!(
+        "rattle-loadbalance-resolution\t1\nreader\tios-xe-ipv4-loadbalance\t1\nprofile\t{}\nmembership-source\t{}\n",
+        profile_name,
+        profile.membership_source(),
+    );
+    write_context(&mut report, &first, prefix.hostname);
+    write_source(&mut report, "prefix", &first);
+    write_evidence(&mut report, &prefix);
+    write_source(&mut report, profile.group_role(), &group_source);
+    write_detail(&mut report, &group);
+    report.push_str("prefix-join\tloadbalance-id\n");
+    for (ordinal, member) in group.members.iter().enumerate() {
+        let slots = match member.slots {
+            Some(count) => count.to_string(),
+            None => String::from("-"),
+        };
+        let _ = writeln!(
+            report,
+            "member\t{}\t{}\t{}\t{}",
+            ordinal, member.line, member.raw, slots
+        );
+        let evidence = state.members[ordinal]
+            .as_ref()
+            .ok_or_else(|| String::from("loadbalance roster is missing resolved members"))?;
+        report.push_str(evidence);
+        let _ = writeln!(report, "end-member\t{}", ordinal);
+    }
+    let _ = writeln!(
+        report,
+        "resolved-members\t{}\nflow-selection\tunknown\nforwarding\tunknown\ncoverage\tpartial",
+        count
+    );
+    Ok(report)
+}
+
+impl Resolution {
+    fn add_acquisition(&mut self, id: &str) -> Result<(), String> {
+        if self.acquisitions.iter().any(|known| known == id) {
+            return Err(String::from(
+                "loadbalance requires pairwise distinct acquisition identifiers",
+            ));
+        }
+        self.acquisitions.push(String::from(id));
+        Ok(())
+    }
+
+    fn member_position(&self, group: &Group<'_>, id: u64) -> Result<usize, String> {
+        let ordinal = group
+            .members
+            .iter()
+            .position(|member| member.id == id)
+            .ok_or_else(|| String::from("supplied adjacency ID is outside the declared roster"))?;
+        if self.members[ordinal].is_some() {
+            return Err(String::from(
+                "repeated observation for a declared numeric member ID",
+            ));
+        }
+        Ok(ordinal)
+    }
+}
+
+fn resolve_f0(
+    paths: &[String],
+    basis: &Basis<'_>,
+    group: &Group<'_>,
+    state: &mut Resolution,
+) -> Result<(), String> {
+    let metadata = read_input(&paths[0])?;
+    let capture = read_input(&paths[1])?;
+    let source = source("f0", &metadata, &capture).map_err(|error| format!("f0: {}", error))?;
+    check_member_source(basis, &source)?;
+    state.add_acquisition(source.claims.acquisition)?;
+    let observed = f0(&capture).map_err(|error| format!("f0: {}", error))?;
+    check_prompt(basis.hostname, observed.hostname)?;
+    let ordinal = state.member_position(group, observed.id.value.number)?;
+    let mut report = String::new();
+    write_source(&mut report, "f0", &source);
+    write_f0(&mut report, &observed);
+    state.members[ordinal] = Some(report);
+    Ok(())
+}
+
+fn resolve_router(
+    paths: &[String],
+    basis: &Basis<'_>,
+    group: &Group<'_>,
+    state: &mut Resolution,
+) -> Result<(), String> {
+    let esp_metadata = read_input(&paths[0])?;
+    let esp_capture = read_input(&paths[1])?;
+    let qfp_metadata = read_input(&paths[2])?;
+    let qfp_capture = read_input(&paths[3])?;
+    let pair = read_pair(&esp_metadata, &esp_capture, &qfp_metadata, &qfp_capture)?;
+    check_member_source(basis, &pair.esp_source)?;
+    check_prompt(basis.hostname, pair.esp.hostname)?;
+    state.add_acquisition(pair.esp_source.claims.acquisition)?;
+    state.add_acquisition(pair.qfp_source.claims.acquisition)?;
+    let ordinal = state.member_position(group, pair.esp.id.value.number)?;
+    let handle = pair.esp.handle.value.number;
+    if state.esp_handles.contains(&handle) {
+        return Err(String::from(
+            "loadbalance members share a numeric ESP hardware handle",
+        ));
+    }
+    state.esp_handles.push(handle);
+    let mut report = String::new();
+    write_pair_observations(&mut report, &pair);
+    state.members[ordinal] = Some(report);
+    Ok(())
+}
+
+fn check_member_source(basis: &Basis<'_>, member: &Source<'_>) -> Result<(), String> {
+    check_context(basis.prefix, member)?;
+    if basis.group.claims.end >= member.claims.start {
+        return Err(String::from(
+            "group acquisition must end before member acquisition starts",
+        ));
+    }
+    Ok(())
+}
+
+fn check_context(prefix: &Source<'_>, other: &Source<'_>) -> Result<(), String> {
+    if prefix.observation_set != other.observation_set || !prefix.claims.same_context(&other.claims)
+    {
+        return Err(String::from(
+            "loadbalance operator-supplied observation-set or context claims differ",
+        ));
+    }
+    Ok(())
+}
+
+fn check_prompt(prefix: &str, other: &str) -> Result<(), String> {
+    if prefix != other {
+        return Err(String::from("loadbalance capture prompt labels differ"));
+    }
+    Ok(())
+}
+
+fn write_f0(report: &mut String, entry: &F0<'_>) {
+    let _ = writeln!(
+        report,
+        "f0-index\t{}\t{}\t{}\t{}\t{}\nf0-handle\t{}\t{}\t(nil)\tcreated\nf0-interface\t{}\t{}\t{}\nf0-next-hop\t{}\t{}\nf0-mtu\t{}\t{}\nf0-encap\t{}\t{}",
+        entry.query.line,
+        entry.query.value,
+        entry.id.line,
+        entry.id.value.hex,
+        entry.id.value.decimal,
+        entry.handle.line,
+        entry.handle.value,
+        entry.interface.line,
+        entry.interface.value.name,
+        entry.interface.value.index,
+        entry.next_hop.line,
+        entry.next_hop.value,
+        entry.mtu.line,
+        entry.mtu.value,
+        entry.encap.line,
+        normalized_encap(&entry.encap.value),
+    );
+}
