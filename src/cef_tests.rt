@@ -1,0 +1,66 @@
+use super::{cef, digest};
+
+const HEADER: &str = "Prefix Next Hop Interface\n";
+
+#[test]
+fn cef_observations_preserve_source_lines_and_repeated_members() {
+    let capture = "lab#show ip cef\r\nPrefix\tNext  Hop  Interface\r\n203.0.113.0/24 192.0.2.3 GigabitEthernet4\r\n203.0.113.0/24 192.0.2.3 GigabitEthernet4\r\n192.0.2.0/24 attached GigabitEthernet4\r\n192.0.2.9/32 receive Vlan70\r\n198.51.100.9/32 receive\r\n198.51.100.0/24 drop\r\n0.0.0.0/0 no route\r\nlab#";
+    let expected = format!(
+        "rattle-cef\t1\tios-xe-ipv4-default-cef\ncapture\t{}\t{}\nview\tcontrol-plane\nentry\t3\t203.0.113.0/24\tnext-hop\t192.0.2.3\tGigabitEthernet4\nentry\t4\t203.0.113.0/24\tnext-hop\t192.0.2.3\tGigabitEthernet4\nentry\t5\t192.0.2.0/24\tattached\t-\tGigabitEthernet4\nentry\t6\t192.0.2.9/32\treceive\t-\tVlan70\nentry\t7\t198.51.100.9/32\treceive\t-\t-\nentry\t8\t198.51.100.0/24\tdrop\t-\t-\nentry\t9\t0.0.0.0/0\tno-route\t-\t-\ncoverage\tpartial\n",
+        capture.len(),
+        digest::sha256(capture.as_bytes()),
+    );
+    assert_eq!(cef::inspect(capture).unwrap(), expected);
+}
+
+#[test]
+fn cef_withholds_incomplete_unsupported_and_damaged_records() {
+    let capture = format!(
+        "{}192.0.2.0/24 192.0.2.2\n192.0.2.0/24 192.0.2.02 Vlan1\n192.0.2.1/24 attached Vlan1\n192.0.2.0/024 receive\n192.0.2.0/24 drop Vlan1\n192.0.2.0/24 attached\n192.0.2.0/24 punt Vlan1\n   192.0.2.2 Vlan1\n--More--\u{8}\n198.51.100.0/24 attac\u{c}hed Vlan3\n198.51.100.0/24 attached Vlan3\n",
+        HEADER
+    );
+    let report = cef::inspect(&capture).unwrap();
+    for line in 2..=9 {
+        assert!(report.contains(&format!(
+            "withheld\t{}\tinvalid-or-unsupported-entry\n",
+            line
+        )));
+    }
+    assert!(report.contains("withheld\t10\tpagination\n"));
+    assert!(report.contains("withheld\t11\tinvalid-physical-line\n"));
+    assert!(report.contains("entry\t12\t198.51.100.0/24\tattached\t-\tVlan3\n"));
+    assert!(report.ends_with("coverage\tpartial\n"));
+}
+
+#[test]
+fn cef_rejects_unsupported_scope_echo_headers_and_damaged_frames() {
+    for prefix in [
+        "lab#show ip cef detail\n",
+        "show ip cef | include 192.0.2.0\n",
+        "show ip cef vrf blue\n",
+        "show ip route\n",
+        "show ip cef\nlab#show ip cef\n",
+        "IPv4 CEF table for VRF other\n",
+        "\0 Prefix Next Hop Interface\n",
+        "Forwarding Table\n",
+        "%CEF not running\n",
+    ] {
+        assert!(cef::inspect(&format!("{}{}", prefix, HEADER)).is_err());
+    }
+    for suffix in [
+        HEADER,
+        "Prefix Next Hop Interface Flags\n",
+        "Interface Prefix Next Hop\n",
+        "VRF: default\n",
+        "Vrf:default#\n",
+        "show version\n",
+        "\0 lab#",
+        "lab#\n\u{c}",
+    ] {
+        assert!(cef::inspect(&format!("{}{}", HEADER, suffix)).is_err());
+    }
+    assert!(cef::inspect("Prefix Next Hop\n").is_err());
+    assert!(cef::inspect(&format!("{}caf\u{e9}", HEADER)).is_err());
+    let report = cef::inspect(&format!("show ip cef\n{}lab>\r\n", HEADER)).unwrap();
+    assert!(report.ends_with("view\tcontrol-plane\ncoverage\tpartial\n"));
+}

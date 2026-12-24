@@ -4,9 +4,11 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 
+mod cef;
 mod digest;
 mod engine;
 mod ingest;
+mod ios_capture;
 mod model;
 mod report;
 mod revision;
@@ -21,8 +23,10 @@ mod revision_tests;
 mod rib_tests;
 #[cfg(test)]
 mod rib_receipt_tests;
+#[cfg(test)]
+mod cef_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE";
+const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE";
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -73,6 +77,12 @@ fn run(args: &[String]) -> Result<String, String> {
         [command, profile, path] if command == "inspect-rib" => {
             validate_rib_profile(profile)?;
             rib::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
+        }
+        [command, profile, path] if command == "inspect-cef" => {
+            if profile != cef::PROFILE {
+                return Err(String::from("expected CEF profile ios-xe-ipv4-default-cef"));
+            }
+            cef::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
         }
         [command, profile, metadata, capture] if command == "seal-rib" => {
             validate_rib_profile(profile)?;

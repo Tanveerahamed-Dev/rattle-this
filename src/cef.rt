@@ -1,0 +1,138 @@
+use std::fmt::Write;
+
+use super::digest;
+use super::ingest::ipv4;
+use super::ios_capture::{
+    CaptureLine, Framing, Layout, at, canonical_prefix, check_capture, check_record, classify_line,
+    interface_name, withhold,
+};
+
+pub const PROFILE: &str = "ios-xe-ipv4-default-cef";
+
+enum Phase {
+    Start,
+    Echoed,
+    Table,
+    End,
+}
+
+enum Disposition<'a> {
+    NextHop(&'a str, &'a str),
+    Attached(&'a str),
+    Receive(Option<&'a str>),
+    Drop,
+    NoRoute,
+}
+
+impl<'a> Disposition<'a> {
+    fn fields(&self) -> (&'static str, &'a str, &'a str) {
+        match self {
+            Self::NextHop(address, interface) => ("next-hop", address, interface),
+            Self::Attached(interface) => ("attached", "-", interface),
+            Self::Receive(interface) => ("receive", "-", interface.unwrap_or("-")),
+            Self::Drop => ("drop", "-", "-"),
+            Self::NoRoute => ("no-route", "-", "-"),
+        }
+    }
+}
+
+pub fn inspect(text: &str) -> Result<String, String> {
+    check_capture(text)?;
+    let mut phase = Phase::Start;
+    let mut report = format!(
+        "rattle-cef\t1\t{}\ncapture\t{}\t{}\nview\tcontrol-plane\n",
+        PROFILE,
+        text.len(),
+        digest::sha256(text.as_bytes()),
+    );
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        check_record(line, raw)?;
+        let record = classify_line(raw, Layout::Cef).map_err(|reason| at(line, reason))?;
+        if matches!(phase, Phase::End) && !matches!(record, CaptureLine::Blank) {
+            return Err(at(line, "unexpected content after terminal prompt"));
+        }
+        match record {
+            CaptureLine::Framing(Framing::Command("show ip cef"))
+                if matches!(phase, Phase::Start) =>
+            {
+                phase = Phase::Echoed;
+            }
+            CaptureLine::Framing(Framing::Command("")) if matches!(phase, Phase::Table) => {
+                phase = Phase::End;
+            }
+            CaptureLine::Framing(Framing::Command(_)) => {
+                return Err(at(line, "expected a single unfiltered show ip cef capture"));
+            }
+            CaptureLine::Framing(Framing::Scope) => {
+                return Err(at(
+                    line,
+                    "forwarding scope outside the default IPv4 CEF profile",
+                ));
+            }
+            CaptureLine::Framing(Framing::DeviceError) => {
+                return Err(at(line, "device reported a command error"));
+            }
+            CaptureLine::Framing(Framing::CefHeader(true))
+                if matches!(phase, Phase::Start | Phase::Echoed) =>
+            {
+                phase = Phase::Table;
+            }
+            CaptureLine::Framing(_) => {
+                return Err(at(line, "invalid or repeated CEF table header"));
+            }
+            CaptureLine::Blank => {}
+            CaptureLine::Pager => withhold(&mut report, line, "pagination"),
+            CaptureLine::Damaged => withhold(&mut report, line, "invalid-physical-line"),
+            CaptureLine::Body { text, .. } if matches!(phase, Phase::Table) => {
+                append_entry(&mut report, line, text);
+            }
+            CaptureLine::Body { .. } => return Err(at(line, "expected Prefix Next Hop Interface")),
+        }
+    }
+    if !matches!(phase, Phase::Table | Phase::End) {
+        return Err(String::from(
+            "capture requires a Prefix Next Hop Interface header",
+        ));
+    }
+    report.push_str("coverage\tpartial\n");
+    Ok(report)
+}
+
+fn append_entry(report: &mut String, line: usize, text: &str) {
+    let mut words = text.split_ascii_whitespace();
+    let Some(prefix) = words.next() else {
+        return;
+    };
+    if canonical_prefix(prefix) {
+        let fields: Vec<&str> = words.collect();
+        if let Some(path) = parse_disposition(&fields) {
+            let (kind, next, interface) = path.fields();
+            let _ = writeln!(
+                report,
+                "entry\t{}\t{}\t{}\t{}\t{}",
+                line, prefix, kind, next, interface
+            );
+            return;
+        }
+    }
+    withhold(report, line, "invalid-or-unsupported-entry");
+}
+
+fn parse_disposition<'a>(fields: &[&'a str]) -> Option<Disposition<'a>> {
+    match fields {
+        ["no", "route"] => Some(Disposition::NoRoute),
+        ["drop"] => Some(Disposition::Drop),
+        ["receive"] => Some(Disposition::Receive(None)),
+        ["receive", interface] if interface_name(interface) => {
+            Some(Disposition::Receive(Some(interface)))
+        }
+        ["attached", interface] if interface_name(interface) => {
+            Some(Disposition::Attached(interface))
+        }
+        [next, interface] if ipv4(next).is_ok() && interface_name(interface) => {
+            Some(Disposition::NextHop(next, interface))
+        }
+        _ => None,
+    }
+}

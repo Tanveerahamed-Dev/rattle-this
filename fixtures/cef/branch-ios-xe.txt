@@ -1,0 +1,14 @@
+branch-lab#show ip cef
+
+Prefix              Next Hop     Interface
+203.0.113.0/24      192.0.2.23   GigabitEthernet2
+203.0.113.0/24      192.0.2.23   GigabitEthernet2
+192.0.2.0/24        attached     GigabitEthernet2
+192.0.2.11/32       receive      GigabitEthernet2
+198.51.100.17/32    receive
+198.51.100.0/24     drop
+0.0.0.0/0           no route
+192.0.2.1/24        attached     GigabitEthernet2
+                    192.0.2.22   GigabitEthernet2
+--More--
+branch-lab#
