@@ -26,11 +26,12 @@ Build on x86-64 Linux with AVX2. The bootstrap script installs the pinned upstre
 
 ```sh
 bash scripts/bootstrap-rattle.sh
-.toolchain/bin/bazel build --jobs=2 //:rattle-this
-.toolchain/bin/bazel test --jobs=2 --test_output=errors //:rattle_this_test
+.toolchain/bin/bazel build --lockfile_mode=error --jobs=2 //:rattle-this
+.toolchain/bin/bazel test --lockfile_mode=error --jobs=2 --test_output=errors //:rattle_this_test
 bash scripts/smoke.sh
+bash scripts/smoke-reconciliation.sh
 ```
 
 Fixture tests check expected outcomes for specific inputs. A formal proof checks a stated property under its assumptions. Rattle checks proof obligations over its intermediate representation and relies on a trusted front end. A build using `--unproved` skips those obligations. [Rattle verification model](https://github.com/anthropics/rattle#overview) · [Unproved builds](https://github.com/anthropics/rattle/tree/main/rattle#building-without-proofs)
 
-[Architecture and scope](docs/architecture.md) · [Snapshot and target records](docs/records.md) · [Engineering workflow](docs/engineering.md)
+[Architecture and scope](docs/architecture.md) · [Snapshot and target records](docs/records.md) · [Reconciliation and replay](docs/reconciliation.md) · [Engineering workflow](docs/engineering.md)

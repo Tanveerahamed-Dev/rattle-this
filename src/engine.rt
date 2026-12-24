@@ -1,4 +1,4 @@
-use super::model::{Action, Endpoint, Flow, Route, Rule, Snapshot};
+use super::model::{Action, Endpoint, Flow, Identity, Route, Rule, Snapshot};
 
 // A wide ECMP fanout must not turn a single flow into an unbounded search.
 const MAX_PATH_STATES: usize = 256;
@@ -54,29 +54,33 @@ struct Pending<'a> {
 }
 
 pub fn evaluate(snapshot: &Snapshot, flow: &Flow) -> Trace {
-    let source = snapshot
-        .endpoints
-        .iter()
-        .find(|endpoint| endpoint.name == flow.source);
-    let destination = snapshot
-        .endpoints
-        .iter()
-        .find(|endpoint| endpoint.name == flow.destination);
-
+    let source = snapshot.binding(&flow.source).identity;
+    let destination = snapshot.binding(&flow.destination).identity;
     let branches = match (source, destination) {
-        (None, _) => unresolved("source-endpoint-missing"),
-        (_, None) => unresolved("destination-endpoint-missing"),
-        (Some(source), Some(destination)) if source.vrf != destination.vrf => {
+        (Identity::Unknown, _) => unresolved("source-endpoint-missing"),
+        (Identity::Absent, _) => unresolved("source-endpoint-absent"),
+        (Identity::Ambiguous, _) => unresolved("source-endpoint-ambiguous"),
+        (_, Identity::Unknown) => unresolved("destination-endpoint-missing"),
+        (_, Identity::Absent) => unresolved("destination-endpoint-absent"),
+        (_, Identity::Ambiguous) => unresolved("destination-endpoint-ambiguous"),
+        (Identity::Present(source), Identity::Present(destination)) if source.vrf != destination.vrf => {
             unresolved("endpoint-vrf-mismatch")
         }
-        (Some(source), Some(destination)) => walk(snapshot, flow, source, destination),
+        (Identity::Present(source), Identity::Present(destination)) => walk(snapshot, flow, source, destination),
     };
 
     Trace {
         outcome: summarize(&branches),
         branches,
-        source_line: source.map(|endpoint| endpoint.line),
-        destination_line: destination.map(|endpoint| endpoint.line),
+        source_line: identity_line(source),
+        destination_line: identity_line(destination),
+    }
+}
+
+fn identity_line(identity: Identity<'_>) -> Option<usize> {
+    match identity {
+        Identity::Present(endpoint) => Some(endpoint.line),
+        _ => None,
     }
 }
 

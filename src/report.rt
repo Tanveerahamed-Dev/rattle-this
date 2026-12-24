@@ -1,7 +1,11 @@
 use std::fmt::Write;
 
 use super::engine::{self, Outcome, Trace};
-use super::model::{Action, Flow, Snapshot};
+use super::model::{Action, Flow, Identity, Snapshot};
+use super::revision::{Revision, ROLES};
+
+const MAX_RECONCILE_REPORT_BYTES: usize = 32 * 1024 * 1024;
+const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finding {
@@ -160,4 +164,146 @@ pub fn compare(before: &Snapshot, after: &Snapshot, flows: &[Flow]) -> String {
     let _ = writeln!(&mut output, "decision\tbefore\t{}", before_summary.decision());
     let _ = writeln!(&mut output, "decision\tafter\t{}", after_summary.decision());
     output
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    Same,
+    Different,
+    Unresolved,
+}
+
+impl Pair {
+    fn known(equal: bool) -> Pair {
+        if equal { Pair::Same } else { Pair::Different }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Pair::Same => "same",
+            Pair::Different => "different",
+            Pair::Unresolved => "unresolved",
+        }
+    }
+}
+
+fn compare_identity(left: Identity<'_>, right: Identity<'_>) -> Pair {
+    match (left, right) {
+        (Identity::Present(left), Identity::Present(right)) => Pair::known(left.same_location(right)),
+        (Identity::Absent, Identity::Absent) => Pair::Same,
+        (Identity::Absent, Identity::Present(_)) | (Identity::Present(_), Identity::Absent) => Pair::Different,
+        _ => Pair::Unresolved,
+    }
+}
+
+fn compare_outcome(left: Outcome, right: Outcome) -> Pair {
+    if left == Outcome::Unknown || right == Outcome::Unknown {
+        Pair::Unresolved
+    } else {
+        Pair::known(left == right)
+    }
+}
+
+fn append_reconciliation(output: &mut String, kind: &str, name: &str, results: [Pair; 3]) {
+    for index in 0..3 {
+        let (left, right) = PAIRS[index];
+        let _ = writeln!(output, "pair\t{}\t{}\t{}\t{}\t{}", kind, name, ROLES[left], ROLES[right], results[index].as_str());
+    }
+    let status = match results {
+        [Pair::Same, Pair::Same, Pair::Same] => "unchanged",
+        [Pair::Different, Pair::Different, Pair::Same] => "matches-proposed",
+        [Pair::Different, Pair::Same, Pair::Different] => "matches-baseline",
+        [Pair::Same, Pair::Different, Pair::Different] => "drift",
+        [Pair::Different, Pair::Different, Pair::Different] => "diverged",
+        _ => "indeterminate",
+    };
+    let _ = writeln!(output, "reconciliation\t{}\t{}\t{}", kind, name, status);
+}
+
+fn append_identity(output: &mut String, role: &str, name: &str, identity: Identity<'_>) {
+    if let Identity::Present(endpoint) = identity {
+        let _ = writeln!(output, "identity\t{}\t{}\tpresent\t{}\t{}\t{}", role, name,
+            endpoint.address_text(), endpoint.node, endpoint.vrf);
+    } else {
+        let state = match identity {
+            Identity::Absent => "absent",
+            Identity::Ambiguous => "ambiguous",
+            _ => "unknown",
+        };
+        let _ = writeln!(output, "identity\t{}\t{}\t{}\t-\t-\t-", role, name, state);
+    }
+}
+
+fn reconcile_identity(output: &mut String, name: &str, revisions: &[Revision; 3]) {
+    let mut identities = [Identity::Unknown; 3];
+    for index in 0..3 {
+        let binding = revisions[index].snapshot.binding(name);
+        identities[index] = binding.identity;
+        append_identity(output, ROLES[index], name, binding.identity);
+        for line in binding.evidence {
+            let _ = writeln!(output, "identity-evidence\t{}\t{}\t{}", ROLES[index], name, line);
+        }
+    }
+    append_reconciliation(output, "endpoint", name, [
+        compare_identity(identities[0], identities[1]),
+        compare_identity(identities[0], identities[2]),
+        compare_identity(identities[1], identities[2]),
+    ]);
+}
+
+fn report_limit(output: &str) -> Result<(), String> {
+    if output.len() > MAX_RECONCILE_REPORT_BYTES {
+        Err(String::from("reconciliation report exceeds 32 MiB"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn reconcile(revisions: &[Revision; 3], targets_digest: &str, flows: &[Flow]) -> Result<String, String> {
+    let namespace = revisions[0].snapshot.namespace.as_deref()
+        .ok_or_else(|| String::from("reconciliation requires version 2 snapshots"))?;
+    if revisions.iter().any(|item| item.snapshot.namespace.as_deref() != Some(namespace)) {
+        return Err(String::from("reconciliation requires matching snapshot namespaces"));
+    }
+
+    let mut output = String::from("rattle-report\t2\treconcile\n");
+    for index in 0..3 {
+        let item = &revisions[index];
+        let _ = writeln!(&mut output, "revision\t{}\t{}\t{}\t{}", ROLES[index], item.snapshot.name, namespace, item.digest);
+    }
+    let _ = writeln!(&mut output, "input\ttargets\t{}", targets_digest);
+    let mut seen: Vec<&str> = Vec::new();
+    for flow in flows {
+        for name in [flow.source.as_str(), flow.destination.as_str()] {
+            if !seen.contains(&name) {
+                seen.push(name);
+                reconcile_identity(&mut output, name, revisions);
+                report_limit(&output)?;
+            }
+        }
+    }
+
+    let mut decisions = [Finding::Satisfied; 3];
+    for flow in flows {
+        append_target(&mut output, flow);
+        let mut outcomes = [Outcome::Unknown; 3];
+        for index in 0..3 {
+            let trace = engine::evaluate(&revisions[index].snapshot, flow);
+            let finding = Finding::from_trace(&trace, flow.expected);
+            outcomes[index] = trace.outcome;
+            decisions[index] = decisions[index].combine(finding);
+            append_trace(&mut output, ROLES[index], flow, &trace, finding);
+        }
+        append_reconciliation(&mut output, "flow", &flow.name, [
+            compare_outcome(outcomes[0], outcomes[1]),
+            compare_outcome(outcomes[0], outcomes[2]),
+            compare_outcome(outcomes[1], outcomes[2]),
+        ]);
+        report_limit(&output)?;
+    }
+    for index in 0..3 {
+        let _ = writeln!(&mut output, "decision\t{}\t{}", ROLES[index], decisions[index].decision());
+    }
+    report_limit(&output)?;
+    Ok(output)
 }

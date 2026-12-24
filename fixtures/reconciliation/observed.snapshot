@@ -1,0 +1,14 @@
+rattle-snapshot 2 campus campus-identity
+node edge-a
+node edge-b
+endpoint-inventory
+endpoint student 192.0.2.10 edge-a campus
+endpoint staff 192.0.2.11 edge-a campus
+endpoint portal 192.0.2.50 edge-b campus
+endpoint portal 192.0.2.50 edge-b campus
+policy edge-a campus permit
+policy edge-b campus permit
+routes edge-a campus
+routes edge-b campus
+route edge-a campus 192.0.2.50/32 edge-b
+link edge-a edge-b

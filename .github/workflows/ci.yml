@@ -31,12 +31,18 @@ jobs:
         run: bash scripts/bootstrap-rattle.sh
       - name: Check packaging rejection and replay isolation
         run: bash scripts/test-evidence-controls.sh
+      - name: Verify the tracked dependency lock
+        run: bash scripts/check-lock.sh
       - name: Build and check proofs
-        run: .toolchain/bin/bazel build --jobs=2 //:rattle-this
+        run: .toolchain/bin/bazel build --lockfile_mode=error --jobs=2 //:rattle-this
       - name: Run Rattle tests
-        run: .toolchain/bin/bazel test --jobs=2 --test_output=all //:rattle_this_test
+        run: .toolchain/bin/bazel test --lockfile_mode=error --jobs=2 --test_output=all //:rattle_this_test
       - name: Exercise the CLI on synthetic snapshots
         run: bash scripts/smoke.sh bazel-bin/rattle_this
+      - name: Reconcile and replay revision-bound snapshots
+        run: bash scripts/smoke-reconciliation.sh bazel-bin/rattle_this
+      - name: Verify the build kept the dependency lock intact
+        run: bash scripts/check-lock.sh
       - name: Bind Linux executable to the checked candidate
         run: bash scripts/stage-candidate.sh bazel-bin/rattle_this
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
