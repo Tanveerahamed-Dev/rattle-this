@@ -77,7 +77,11 @@ pub(crate) fn classify_line<'a>(
             diagnostic.push(byte as char);
         }
     }
-    if recognize_framing(diagnostic.trim_ascii(), layout).is_some() {
+    if recognize_framing(diagnostic.trim_ascii(), layout).is_some()
+        || (matches!(layout, Layout::Fp { .. })
+            && raw.contains("\u{1b}[")
+            && recognize_framing(fp_sgr_diagnostic(raw).trim_ascii(), layout).is_some())
+    {
         return Err("invalid physical capture framing");
     }
     Ok(if pager {
@@ -89,6 +93,37 @@ pub(crate) fn classify_line<'a>(
 
 fn physical_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b' '..=b'~')
+}
+
+fn fp_sgr_diagnostic(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut diagnostic = String::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if byte == 0x1b && bytes.get(cursor + 1) == Some(&b'[') {
+            cursor += 2;
+            let parameters = cursor;
+            while cursor < bytes.len() && matches!(bytes[cursor], b'0'..=b'9' | b';' | b':') {
+                cursor += 1;
+            }
+            if bytes.get(cursor) == Some(&b'm') {
+                cursor += 1;
+            } else {
+                // An unsupported sequence keeps the printable bytes already scanned.
+                diagnostic.push('[');
+                for &parameter in &bytes[parameters..cursor] {
+                    diagnostic.push(parameter as char);
+                }
+            }
+            continue;
+        }
+        if physical_byte(byte) {
+            diagnostic.push(byte as char);
+        }
+        cursor += 1;
+    }
+    diagnostic
 }
 
 fn recognize_framing<'a>(text: &'a str, layout: Layout<'_>) -> Option<Framing<'a>> {

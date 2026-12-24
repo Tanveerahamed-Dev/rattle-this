@@ -91,6 +91,63 @@ const DOTTED_ECHO: &str =
     "192.0.2.1/32->show platform software ip fp active cef detail\nForwarding Table\n";
 
 #[test]
+fn esp_graphic_rendition_can_reveal_damaged_framing() {
+    let opening =
+        "192.0.2.1/32-#show platform software ip fp active cef detail\nForwarding Table\n";
+    for leading in [
+        "\u{1b}[31m",
+        "\u{1b}[m",
+        "\u{1b}[1;31m",
+        "\u{1b}[38:2::255:0:0m",
+    ] {
+        let capture = format!("{}{}192.0.2.1/32->\u{1b}[0m\n", opening, leading);
+        assert_eq!(
+            fp::inspect(&capture).unwrap_err(),
+            "line 3: invalid physical capture framing"
+        );
+    }
+    let capture = format!(
+        "{}\u{1b}[31mIPv4 routes for table example/base\u{1b}[0m\n",
+        HEADER
+    );
+    assert_eq!(
+        fp::inspect(&capture).unwrap_err(),
+        "line 3: invalid physical capture framing"
+    );
+}
+
+#[test]
+fn esp_graphic_rendition_never_recovers_body_data() {
+    let capture = format!(
+        "{}\u{1b}[32m192.0.2.0/24 -> OBJ_ADJ_DROP (2), urpf: 5\u{1b}[0m\n\u{1b}[m--More--\u{1b}[0m\n\u{1b}[?31mR#\n\u{1b}[31KR#\n\u{1b}[31 R#\n198.51.100.0/24 -> OBJ_ADJ_DROP (3), urpf: 6\n",
+        HEADER,
+    );
+    let report = fp::inspect(&capture).unwrap();
+    assert!(report.contains(&format!(
+        "capture\t{}\t{}\n",
+        capture.len(),
+        digest::sha256(capture.as_bytes()),
+    )));
+    assert!(report.contains("withheld\t3\tinvalid-physical-line\nwithheld\t4\tpagination\n"));
+    for line in 5..=7 {
+        assert!(report.contains(&format!("withheld\t{}\tinvalid-physical-line\n", line)));
+    }
+    assert!(!report.contains("entry\t3\t"));
+    assert!(report.contains("entry\t8\t198.51.100.0/24\t"));
+}
+
+#[test]
+fn other_ios_layouts_keep_the_existing_damaged_projection() {
+    let rib = super::rib::inspect(
+        "Codes: C - connected\nGateway of last resort is not set\n\u{1b}[31mR#\u{1b}[0m\n",
+    )
+    .unwrap();
+    let cef = super::cef::inspect("Prefix Next Hop Interface\n\u{1b}[31mR#\u{1b}[0m\n").unwrap();
+    assert!(rib.ends_with("withheld\t3\tinvalid-physical-line\ncoverage\tpartial\n"));
+    assert!(cef.ends_with("withheld\t2\tinvalid-physical-line\ncoverage\tpartial\n"));
+}
+
+#[test]
 fn fp_matching_prompt_closes_table_before_following_rows() {
     let report = fp::inspect(&format!("{}192.0.2.1/32->\r\n\n", DOTTED_ECHO)).unwrap();
     assert!(report.ends_with("vrf\tunknown\ncoverage\tpartial\n"));

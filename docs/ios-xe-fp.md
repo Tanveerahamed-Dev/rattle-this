@@ -24,4 +24,6 @@ Each accepted canonical IPv4 prefix retains the reported object and numeric lite
 
 A blank line, pager, damaged line, new prefix, or unsupported record ends that association. The report retains duplicate observations and their one-based physical line numbers. A mismatched echo or heading, explicit scope, IPv6 prefix, route-processor dialect, device error, or recognizable damaged framing exits with status 2 and no report.
 
+To detect damaged FP framing, the reader also checks a diagnostic view that omits complete 7-bit Select Graphic Rendition sequences. The supported shape is ESC, `[`, zero or more digits, semicolons or colons, and final `m`. The reader uses that view only to reject a concealed frame. It leaves printable bytes from malformed or unsupported sequences in the diagnostic view and uses the original capture for all observations and identity. The subset follows the control-sequence and SGR forms in sections 5.4, 5.4.2, and 8.3.117. [ECMA-48, fifth edition](https://www.ecma-international.org/wp-content/uploads/ECMA-48_5th_edition_june_1991.pdf)
+
 Coverage is always partial. The capture digest binds the original bytes. The report supplies no absence claim and does not enter normalized forwarding decisions or RIB receipts.
