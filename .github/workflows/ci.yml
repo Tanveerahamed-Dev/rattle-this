@@ -2,6 +2,7 @@ name: Rattle build and tests
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -9,7 +10,17 @@ permissions:
   contents: read
 
 jobs:
-  linux:
+  evidence-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Test the receipt verifier and its negative controls
+        run: python3 -B -m unittest discover -s engineering -v
+
+  proof:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -18,9 +29,33 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rattle and Bazel
         run: bash scripts/bootstrap-rattle.sh
+      - name: Check packaging rejection and replay isolation
+        run: bash scripts/test-evidence-controls.sh
+      - name: Verify the tracked dependency lock
+        run: bash scripts/check-lock.sh
       - name: Build and check proofs
-        run: .toolchain/bin/bazel build --jobs=2 //:rattle-this
+        run: .toolchain/bin/bazel build --lockfile_mode=error --define checked=off --jobs=2 //:rattle-this
+      - name: Reject incorrect decision proofs and rebuild restored source
+        run: bash scripts/check-decision-proofs.sh
       - name: Run Rattle tests
-        run: .toolchain/bin/bazel test --jobs=2 --test_output=errors //:rattle_this_test
+        run: .toolchain/bin/bazel test --lockfile_mode=error --jobs=2 --test_output=all //:rattle_this_test
       - name: Exercise the CLI on synthetic snapshots
         run: bash scripts/smoke.sh bazel-bin/rattle_this
+      - name: Reconcile and replay revision-bound snapshots
+        run: bash scripts/smoke-reconciliation.sh bazel-bin/rattle_this
+      - name: Inspect a synthetic IOS XE route capture
+        run: bash scripts/smoke-rib.sh bazel-bin/rattle_this
+      - name: Seal and reopen offline IOS XE evidence
+        run: bash scripts/smoke-rib-receipt.sh bazel-bin/rattle_this
+      - name: Verify the build kept the dependency lock intact
+        run: |
+          bash scripts/check-lock.sh
+          git diff --exit-code HEAD --
+      - name: Bind Linux executable to the checked candidate
+        run: bash scripts/stage-candidate.sh bazel-bin/rattle_this
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-proof-checked
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14

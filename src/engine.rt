@@ -1,4 +1,4 @@
-use super::model::{Action, Endpoint, Flow, Route, Rule, Snapshot};
+use super::model::{Action, Endpoint, Flow, Identity, Route, Rule, Snapshot};
 
 // A wide ECMP fanout must not turn a single flow into an unbounded search.
 const MAX_PATH_STATES: usize = 256;
@@ -23,6 +23,30 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum BranchOutcome {
+    Reachable,
+    Blocked,
+    Unknown,
+}
+
+impl BranchOutcome {
+    pub fn as_outcome(self) -> Outcome {
+        match self {
+            Self::Reachable => Outcome::Reachable,
+            Self::Blocked => Outcome::Blocked,
+            Self::Unknown => Outcome::Unknown,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Outcome> for BranchOutcome {
+    fn eq(&self, other: &Outcome) -> bool {
+        self.as_outcome() == *other
+    }
+}
+
 pub struct Trace {
     pub outcome: Outcome,
     pub branches: Vec<Branch>,
@@ -31,7 +55,7 @@ pub struct Trace {
 }
 
 pub struct Branch {
-    pub outcome: Outcome,
+    pub outcome: BranchOutcome,
     pub hops: Vec<Hop>,
     pub reason: &'static str,
 }
@@ -54,36 +78,40 @@ struct Pending<'a> {
 }
 
 pub fn evaluate(snapshot: &Snapshot, flow: &Flow) -> Trace {
-    let source = snapshot
-        .endpoints
-        .iter()
-        .find(|endpoint| endpoint.name == flow.source);
-    let destination = snapshot
-        .endpoints
-        .iter()
-        .find(|endpoint| endpoint.name == flow.destination);
-
+    let source = snapshot.binding(&flow.source).identity;
+    let destination = snapshot.binding(&flow.destination).identity;
     let branches = match (source, destination) {
-        (None, _) => unresolved("source-endpoint-missing"),
-        (_, None) => unresolved("destination-endpoint-missing"),
-        (Some(source), Some(destination)) if source.vrf != destination.vrf => {
+        (Identity::Unknown, _) => unresolved("source-endpoint-missing"),
+        (Identity::Absent, _) => unresolved("source-endpoint-absent"),
+        (Identity::Ambiguous, _) => unresolved("source-endpoint-ambiguous"),
+        (_, Identity::Unknown) => unresolved("destination-endpoint-missing"),
+        (_, Identity::Absent) => unresolved("destination-endpoint-absent"),
+        (_, Identity::Ambiguous) => unresolved("destination-endpoint-ambiguous"),
+        (Identity::Present(source), Identity::Present(destination)) if source.vrf != destination.vrf => {
             unresolved("endpoint-vrf-mismatch")
         }
-        (Some(source), Some(destination)) => walk(snapshot, flow, source, destination),
+        (Identity::Present(source), Identity::Present(destination)) => walk(snapshot, flow, source, destination),
     };
 
     Trace {
         outcome: summarize(&branches),
         branches,
-        source_line: source.map(|endpoint| endpoint.line),
-        destination_line: destination.map(|endpoint| endpoint.line),
+        source_line: identity_line(source),
+        destination_line: identity_line(destination),
+    }
+}
+
+fn identity_line(identity: Identity<'_>) -> Option<usize> {
+    match identity {
+        Identity::Present(endpoint) => Some(endpoint.line),
+        _ => None,
     }
 }
 
 fn unresolved(reason: &'static str) -> Vec<Branch> {
     let mut branches = Vec::new();
     branches.push(Branch {
-        outcome: Outcome::Unknown,
+        outcome: BranchOutcome::Unknown,
         hops: Vec::new(),
         reason,
     });
@@ -95,13 +123,9 @@ fn summarize(branches: &[Branch]) -> Outcome {
     let mut blocked = false;
     for branch in branches {
         match branch.outcome {
-            Outcome::Reachable => reachable = true,
-            Outcome::Blocked => blocked = true,
-            Outcome::Mixed => {
-                reachable = true;
-                blocked = true;
-            }
-            Outcome::Unknown => return Outcome::Unknown,
+            BranchOutcome::Reachable => reachable = true,
+            BranchOutcome::Blocked => blocked = true,
+            BranchOutcome::Unknown => return Outcome::Unknown,
         }
     }
     match (reachable, blocked) {
@@ -137,7 +161,7 @@ fn walk(
         } = state;
         if missing_link {
             branches.push(Branch {
-                outcome: Outcome::Unknown,
+                outcome: BranchOutcome::Unknown,
                 hops,
                 reason: "link-evidence-missing",
             });
@@ -154,29 +178,29 @@ fn walk(
             link_line: None,
         };
         if hops.iter().any(|previous| previous.node.as_str() == node) {
-            branches.push(finish(hops, hop, Outcome::Unknown, "routing-loop"));
+            branches.push(finish(hops, hop, BranchOutcome::Unknown, "routing-loop"));
             continue;
         }
         if node_record.is_none() {
-            branches.push(finish(hops, hop, Outcome::Unknown, "node-missing"));
+            branches.push(finish(hops, hop, BranchOutcome::Unknown, "node-missing"));
             continue;
         }
         let decision = policy_decision(snapshot, node, vrf, flow, source.address, destination.address);
         let (action, policy_scope_line, policy_line) = match decision {
             Some(decision) => decision,
             None => {
-                branches.push(finish(hops, hop, Outcome::Unknown, "policy-evidence-missing"));
+                branches.push(finish(hops, hop, BranchOutcome::Unknown, "policy-evidence-missing"));
                 continue;
             }
         };
         hop.policy_scope_line = Some(policy_scope_line);
         hop.policy_line = Some(policy_line);
         if action == Action::Deny {
-            branches.push(finish(hops, hop, Outcome::Blocked, "policy-deny"));
+            branches.push(finish(hops, hop, BranchOutcome::Blocked, "policy-deny"));
             continue;
         }
         if node == destination.node.as_str() {
-            branches.push(finish(hops, hop, Outcome::Reachable, "delivered"));
+            branches.push(finish(hops, hop, BranchOutcome::Reachable, "delivered"));
             continue;
         }
         let table = snapshot
@@ -186,7 +210,7 @@ fn walk(
         let table = match table {
             Some(table) => table,
             None => {
-                branches.push(finish(hops, hop, Outcome::Unknown, "route-table-missing"));
+                branches.push(finish(hops, hop, BranchOutcome::Unknown, "route-table-missing"));
                 continue;
             }
         };
@@ -201,12 +225,12 @@ fn walk(
         let best_length = match best_length {
             Some(length) => length,
             None => {
-                branches.push(finish(hops, hop, Outcome::Blocked, "route-not-found"));
+                branches.push(finish(hops, hop, BranchOutcome::Blocked, "route-not-found"));
                 continue;
             }
         };
         if hops.len() == MAX_PATH_HOPS - 1 {
-            branches.push(finish(hops, hop, Outcome::Unknown, "hop-limit"));
+            branches.push(finish(hops, hop, BranchOutcome::Unknown, "hop-limit"));
             continue;
         }
 
@@ -222,7 +246,7 @@ fn walk(
                     branches.push(finish(
                         hops.clone(),
                         hop.clone(),
-                        Outcome::Unknown,
+                        BranchOutcome::Unknown,
                         "path-limit",
                     ));
                     limit_reported = true;
@@ -254,7 +278,7 @@ fn walk(
     branches
 }
 
-fn finish(mut hops: Vec<Hop>, hop: Hop, outcome: Outcome, reason: &'static str) -> Branch {
+fn finish(mut hops: Vec<Hop>, hop: Hop, outcome: BranchOutcome, reason: &'static str) -> Branch {
     hops.push(hop);
     Branch { outcome, hops, reason }
 }

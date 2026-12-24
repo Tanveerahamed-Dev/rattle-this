@@ -1,0 +1,182 @@
+use super::{digest, rib};
+
+const LEGEND: &str = "Codes: C - connected, S - static, O - OSPF\n";
+const TABLE: &str =
+    "Codes: C - connected, S - static, O - OSPF\nGateway of last resort is not set\n";
+
+#[test]
+fn paths_preserve_physical_and_prefix_lines() {
+    let capture = format!(
+        "{}B 203.0.113.0/24\n  [20/5] via 192.0.2.2, 00:01:30\n  [20/5] via 192.0.2.3, 1d01h, GigabitEthernet0/1\nS 198.51.100.0/24 is directly connected, Null0\nO E2 192.0.2.0/24 [110/10] via 192.0.2.4, 2w3d4h5m6s\n",
+        TABLE
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("route\t4\t3\tB\t203.0.113.0/24\t20\t5\t192.0.2.2\t-\n"));
+    assert!(
+        report.contains("route\t5\t3\tB\t203.0.113.0/24\t20\t5\t192.0.2.3\tGigabitEthernet0/1\n")
+    );
+    assert!(report.contains("route\t6\t6\tS\t198.51.100.0/24\t-\t-\t-\tNull0\n"));
+    assert!(report.contains("route\t7\t7\tO-E2\t192.0.2.0/24\t110\t10\t192.0.2.4\t-\n"));
+    assert!(report.ends_with("coverage\tpartial\n"));
+}
+
+#[test]
+fn damaged_boundaries_do_not_borrow_the_previous_route() {
+    let capture = format!(
+        "{}O 203.0.113.0/24 [110/5] via 192.0.2.10\n--More--\u{8}\n  [110/5] via 192.0.2.11\nS 198.51.100.1/24 [1/0] via 192.0.2.12\nO 192.0.2.0/24\n  [110/x] via 192.0.2.13\n  [110/5] via 192.0.2.14\nC 198.51.100.0/24 is directly connected, Vlan42\n",
+        TABLE
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("route\t3\t3\tO\t203.0.113.0/24"));
+    assert!(report.contains("withheld\t4\tpagination\nwithheld\t5\torphan-continuation\n"));
+    assert!(report.contains("withheld\t6\tunsupported-prefix\nwithheld\t7\tmissing-path\n"));
+    assert!(
+        report.contains("withheld\t8\tmalformed-continuation\nwithheld\t9\torphan-continuation\n")
+    );
+    assert!(report.contains("route\t10\t10\tC\t198.51.100.0/24"));
+    assert!(!report.contains("192.0.2.11"));
+}
+
+#[test]
+fn wrong_scope_and_command_errors_reject_the_entire_capture() {
+    assert!(rib::inspect(&format!("lab#show ip route ospf\n{}", TABLE)).is_err());
+    assert!(rib::inspect(&format!("show ip route | include 192.0.2.0\n{}", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}Routing Table: blue\n", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}Routing entry for 192.0.2.0/24\n", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}{}", TABLE, TABLE)).is_err());
+    assert!(
+        rib::inspect(&format!(
+            "{}% Invalid input detected at '^' marker.\n",
+            TABLE
+        ))
+        .is_err()
+    );
+    assert!(rib::inspect(&format!("{}Gateway of last resort is untrusted\n", LEGEND)).is_err());
+    assert!(rib::inspect(LEGEND).is_err());
+    assert!(rib::inspect("Gateway of last resort is not set").is_err());
+}
+
+#[test]
+fn physical_capture_identity_preserves_line_endings() {
+    let capture = "Codes: L - local\r\n\r\nGateway of last resort is 192.0.2.1 to network 0.0.0.0\r\nL 192.0.2.2/32 is directly connected, Vlan2";
+    let report = rib::inspect(capture).unwrap();
+    assert!(report.contains(&format!(
+        "capture\t{}\t{}\n",
+        capture.len(),
+        digest::sha256(capture.as_bytes()),
+    )));
+    assert!(report.contains("route\t4\t4\tL\t192.0.2.2/32"));
+    let empty = rib::inspect(TABLE).unwrap();
+    assert!(!empty.contains("route\t"));
+    assert!(empty.ends_with("coverage\tpartial\n"));
+    assert!(rib::inspect(&format!("{}é\n", TABLE)).is_err());
+}
+
+#[test]
+fn terminal_prompt_requires_a_valid_physical_line() {
+    assert!(rib::inspect(&format!("{}R#\r", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}R#\u{c}", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}R#\r\n", TABLE)).is_ok());
+    assert!(rib::inspect(&format!("{}R#", TABLE)).is_ok());
+}
+
+#[test]
+fn controls_cannot_hide_a_prompt_from_framing_checks() {
+    for prompt in [
+        "\rR#",
+        "R\r#",
+        "R#\r",
+        "\u{c}R#",
+        "R\u{c}#",
+        "R#\u{c}",
+        "\0R>",
+        "R\0>",
+        "R>\0",
+        "\u{7f}R#",
+        "R\u{7f}#",
+        "R#\u{7f}",
+        "R\u{8}>\n",
+        "R#\u{1b}\n",
+    ] {
+        assert!(rib::inspect(&format!("{}{}", TABLE, prompt)).is_err());
+    }
+    for prompt in ["R#\n", "R>\r\n", " R#\t", "R#"] {
+        assert!(rib::inspect(&format!("{}{}", TABLE, prompt)).is_ok());
+    }
+    assert!(rib::inspect(&format!("R\u{c}#show ip route\n{}", TABLE)).is_err());
+    assert!(rib::inspect(&format!("{}R>unexpected#suffix\n", TABLE)).is_err());
+}
+
+#[test]
+fn framing_detection_filters_before_trimming_edge_padding() {
+    for prompt in [
+        "\0 R#",
+        "\0\tR>",
+        " \0\tR#\t\r\n",
+        " R\u{c}1>\n",
+        "R#\t\u{7f} \r\n",
+        "R>\r\r\n",
+        "R>\r",
+    ] {
+        let error = rib::inspect(&format!("{}{}", TABLE, prompt)).unwrap_err();
+        assert_eq!(error, "line 3: invalid physical capture framing");
+    }
+    for prompt in [" \tR#", "\tR> \r\n", " R#\t\n \t\r\n"] {
+        assert!(rib::inspect(&format!("{}{}", TABLE, prompt)).is_ok());
+    }
+    assert!(rib::inspect(&format!("{}R#\n \u{c}\t\n", TABLE)).is_err());
+}
+
+#[test]
+fn damaged_control_records_cannot_hide_scope_or_change_phase() {
+    assert_eq!(
+        rib::inspect(&format!("sh\0ow ip route\n{}", TABLE)).unwrap_err(),
+        "line 1: invalid physical capture framing",
+    );
+    for record in [
+        "Routing\0 Table: blue",
+        "IP Route Table for\u{8} VRF blue",
+        "IP rout\u{7f}ing table name is blue",
+        "Routing en\0try for 192.0.2.0/24",
+        "R>sho\0w ip route vrf blue | include --More--",
+        "\0 % Invalid input detected",
+        "Am\0biguous command",
+        "Cod\0es: S - static",
+        "Gatew\0ay of last resort is not set",
+    ] {
+        let error = rib::inspect(&format!("{}{}\n", TABLE, record)).unwrap_err();
+        assert_eq!(error, "line 3: invalid physical capture framing");
+    }
+    let capture = format!(
+        "{}   % - routing code\u{c}\nGateway of last resort is not set\nR#\n",
+        LEGEND
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("withheld\t2\tinvalid-physical-line\n"));
+}
+
+#[test]
+fn malformed_route_and_pager_records_remain_withheld() {
+    let capture = format!(
+        "{}S 203.0.113.0/24 [1/0] via 192.0.2.2\u{c}#note\n--More--\u{8}>\nC 198.51.100.0/24 is directly connected, Vlan3\nR#\n",
+        TABLE
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("withheld\t3\tinvalid-physical-line\n"));
+    assert!(report.contains("withheld\t4\tpagination\n"));
+    assert!(report.contains("route\t5\t5\tC\t198.51.100.0/24\t-\t-\t-\tVlan3\n"));
+}
+
+#[test]
+fn static_next_hops_and_direct_interfaces_can_continue_each_other() {
+    let capture = format!(
+        "{}S 198.51.100.0/24 is directly connected, Vlan18\n  [1/0] via 192.0.2.17\nS* 0.0.0.0/0 [1/0] via 192.0.2.23\n  is directly connected, Vlan21\n",
+        TABLE
+    );
+    let report = rib::inspect(&capture).unwrap();
+    assert!(report.contains("route\t3\t3\tS\t198.51.100.0/24\t-\t-\t-\tVlan18\n"));
+    assert!(report.contains("route\t4\t3\tS\t198.51.100.0/24\t1\t0\t192.0.2.17\t-\n"));
+    assert!(report.contains("route\t5\t5\tS*\t0.0.0.0/0\t1\t0\t192.0.2.23\t-\n"));
+    assert!(report.contains("route\t6\t5\tS*\t0.0.0.0/0\t-\t-\t-\tVlan21\n"));
+    assert!(!report.contains("withheld\t"));
+}

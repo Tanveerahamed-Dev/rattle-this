@@ -55,4 +55,8 @@ decision ROLE clear|block|hold
 
 The role is `current` for `explain`, and `before` or `after` for `compare`. `target` points to a line in the target file. The evidence lines in `flow` and `hop` point to the snapshot for the row's role. `POLICY_SCOPE_LINE` points to the `policy` declaration. `POLICY_VERDICT_LINE` points to a matching `rule`, or repeats the policy declaration line when its default applies. `ROUTES_LINE` points to the route table completeness declaration.
 
+For a durable comparison, run `bash scripts/record-case.sh NEW_DIRECTORY EXECUTABLE BEFORE AFTER TARGETS`. The directory contains the executable and captured input bytes, report, error output, exit status, and SHA-256 manifests. The executable reads the captured copies. Keep case directories containing sensitive network data in authorized local storage.
+
 `change` appears during comparisons. Its assessment is `regression`, `improvement`, `unchanged-match`, `unchanged-mismatch`, `changed-mismatch`, or `indeterminate`. These assessments compare the expectation and outcome. Inspect the associated traces for changes to the path or evidence.
+
+[Snapshot version 2](reconciliation.md) adds namespaced attachment evidence and three-role reconciliation. Existing version 1 inputs and reports remain supported.

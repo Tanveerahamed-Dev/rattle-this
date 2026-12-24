@@ -1,7 +1,34 @@
 use std::fmt::Write;
 
-use super::engine::{self, Outcome, Trace};
-use super::model::{Action, Flow, Snapshot};
+use super::engine::{self, BranchOutcome, Outcome, Trace};
+use super::model::{Action, Flow, Identity, Snapshot};
+use super::revision::{Revision, ROLES};
+
+const MAX_RECONCILE_REPORT_BYTES: usize = 32 * 1024 * 1024;
+const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+const SATISFIED_RANK: u8 = 0;
+const UNRESOLVED_RANK: u8 = 1;
+const VIOLATED_RANK: u8 = 2;
+
+#[total]
+fn branch_rank(expected_permit: bool, observed_permit: Option<bool>) -> u8
+    ensures { result ≡ specs.branch_rank expected_permit observed_permit }
+{
+    match (expected_permit, observed_permit) {
+        (true, Some(true)) => SATISFIED_RANK,
+        (false, Some(false)) => SATISFIED_RANK,
+        (true, Some(false)) => VIOLATED_RANK,
+        (false, Some(true)) => VIOLATED_RANK,
+        (_, None) => UNRESOLVED_RANK,
+    }
+}
+
+#[total]
+fn combine_rank(left: u8, right: u8) -> u8
+    ensures { result ≡ max left right }
+{
+    if left < right { right } else { left }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finding {
@@ -12,16 +39,35 @@ enum Finding {
 
 impl Finding {
     fn from_trace(trace: &Trace, expected: Action) -> Finding {
-        let witness = match expected {
-            Action::Permit => Outcome::Blocked,
-            Action::Deny => Outcome::Reachable,
-        };
-        if trace.branches.iter().any(|branch| branch.outcome == witness) {
-            Finding::Violated
-        } else if trace.outcome == Outcome::Unknown {
-            Finding::Unresolved
-        } else {
-            Finding::Satisfied
+        if trace.branches.is_empty() {
+            return Finding::Unresolved;
+        }
+        let expected_permit = expected == Action::Permit;
+        let mut rank = SATISFIED_RANK;
+        for branch in &trace.branches {
+            let observed_permit = match branch.outcome {
+                BranchOutcome::Reachable => Some(true),
+                BranchOutcome::Blocked => Some(false),
+                BranchOutcome::Unknown => None,
+            };
+            rank = combine_rank(rank, branch_rank(expected_permit, observed_permit));
+        }
+        Finding::from_rank(rank)
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Finding::Satisfied => SATISFIED_RANK,
+            Finding::Unresolved => UNRESOLVED_RANK,
+            Finding::Violated => VIOLATED_RANK,
+        }
+    }
+
+    fn from_rank(rank: u8) -> Finding {
+        match rank {
+            SATISFIED_RANK => Finding::Satisfied,
+            VIOLATED_RANK => Finding::Violated,
+            _ => Finding::Unresolved,
         }
     }
 
@@ -34,11 +80,7 @@ impl Finding {
     }
 
     fn combine(self, other: Finding) -> Finding {
-        match (self, other) {
-            (Finding::Violated, _) | (_, Finding::Violated) => Finding::Violated,
-            (Finding::Unresolved, _) | (_, Finding::Unresolved) => Finding::Unresolved,
-            (Finding::Satisfied, Finding::Satisfied) => Finding::Satisfied,
-        }
+        Finding::from_rank(combine_rank(self.rank(), other.rank()))
     }
 
     fn decision(self) -> &'static str {
@@ -77,7 +119,7 @@ fn append_trace(output: &mut String, role: &str, flow: &Flow, trace: &Trace, fin
             role,
             flow.name,
             branch_number,
-            branch.outcome.as_str(),
+            branch.outcome.as_outcome().as_str(),
             branch.reason
         );
         for (hop_index, hop) in branch.hops.iter().enumerate() {
@@ -160,4 +202,184 @@ pub fn compare(before: &Snapshot, after: &Snapshot, flows: &[Flow]) -> String {
     let _ = writeln!(&mut output, "decision\tbefore\t{}", before_summary.decision());
     let _ = writeln!(&mut output, "decision\tafter\t{}", after_summary.decision());
     output
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pair {
+    Same,
+    Different,
+    Unresolved,
+}
+
+impl Pair {
+    fn known(equal: bool) -> Pair {
+        if equal { Pair::Same } else { Pair::Different }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Pair::Same => "same",
+            Pair::Different => "different",
+            Pair::Unresolved => "unresolved",
+        }
+    }
+}
+
+fn compare_identity(left: Identity<'_>, right: Identity<'_>) -> Pair {
+    match (left, right) {
+        (Identity::Present(left), Identity::Present(right)) => Pair::known(left.same_location(right)),
+        (Identity::Absent, Identity::Absent) => Pair::Same,
+        (Identity::Absent, Identity::Present(_)) | (Identity::Present(_), Identity::Absent) => Pair::Different,
+        _ => Pair::Unresolved,
+    }
+}
+
+fn compare_outcome(left: Outcome, right: Outcome) -> Pair {
+    if left == Outcome::Unknown || right == Outcome::Unknown {
+        Pair::Unresolved
+    } else {
+        Pair::known(left == right)
+    }
+}
+
+fn append_reconciliation(output: &mut String, kind: &str, name: &str, results: [Pair; 3]) {
+    for index in 0..3 {
+        let (left, right) = PAIRS[index];
+        let _ = writeln!(output, "pair\t{}\t{}\t{}\t{}\t{}", kind, name, ROLES[left], ROLES[right], results[index].as_str());
+    }
+    let status = match results {
+        [Pair::Same, Pair::Same, Pair::Same] => "unchanged",
+        [Pair::Different, Pair::Different, Pair::Same] => "matches-proposed",
+        [Pair::Different, Pair::Same, Pair::Different] => "matches-baseline",
+        [Pair::Same, Pair::Different, Pair::Different] => "drift",
+        [Pair::Different, Pair::Different, Pair::Different] => "diverged",
+        _ => "indeterminate",
+    };
+    let _ = writeln!(output, "reconciliation\t{}\t{}\t{}", kind, name, status);
+}
+
+fn append_identity(output: &mut String, role: &str, name: &str, identity: Identity<'_>) {
+    if let Identity::Present(endpoint) = identity {
+        let _ = writeln!(output, "identity\t{}\t{}\tpresent\t{}\t{}\t{}", role, name,
+            endpoint.address_text(), endpoint.node, endpoint.vrf);
+    } else {
+        let state = match identity {
+            Identity::Absent => "absent",
+            Identity::Ambiguous => "ambiguous",
+            _ => "unknown",
+        };
+        let _ = writeln!(output, "identity\t{}\t{}\t{}\t-\t-\t-", role, name, state);
+    }
+}
+
+fn reconcile_identity(output: &mut String, name: &str, revisions: &[Revision; 3]) {
+    let mut identities = [Identity::Unknown; 3];
+    for index in 0..3 {
+        let binding = revisions[index].snapshot.binding(name);
+        identities[index] = binding.identity;
+        append_identity(output, ROLES[index], name, binding.identity);
+        for line in binding.evidence {
+            let _ = writeln!(output, "identity-evidence\t{}\t{}\t{}", ROLES[index], name, line);
+        }
+    }
+    append_reconciliation(output, "endpoint", name, [
+        compare_identity(identities[0], identities[1]),
+        compare_identity(identities[0], identities[2]),
+        compare_identity(identities[1], identities[2]),
+    ]);
+}
+
+fn report_limit(output: &str) -> Result<(), String> {
+    if output.len() > MAX_RECONCILE_REPORT_BYTES {
+        Err(String::from("reconciliation report exceeds 32 MiB"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn reconcile(revisions: &[Revision; 3], targets_digest: &str, flows: &[Flow]) -> Result<String, String> {
+    let namespace = revisions[0].snapshot.namespace.as_deref()
+        .ok_or_else(|| String::from("reconciliation requires version 2 snapshots"))?;
+    if revisions.iter().any(|item| item.snapshot.namespace.as_deref() != Some(namespace)) {
+        return Err(String::from("reconciliation requires matching snapshot namespaces"));
+    }
+
+    let mut output = String::from("rattle-report\t2\treconcile\n");
+    for index in 0..3 {
+        let item = &revisions[index];
+        let _ = writeln!(&mut output, "revision\t{}\t{}\t{}\t{}", ROLES[index], item.snapshot.name, namespace, item.digest);
+    }
+    let _ = writeln!(&mut output, "input\ttargets\t{}", targets_digest);
+    let mut seen: Vec<&str> = Vec::new();
+    for flow in flows {
+        for name in [flow.source.as_str(), flow.destination.as_str()] {
+            if !seen.contains(&name) {
+                seen.push(name);
+                reconcile_identity(&mut output, name, revisions);
+                report_limit(&output)?;
+            }
+        }
+    }
+
+    let mut decisions = [Finding::Satisfied; 3];
+    for flow in flows {
+        append_target(&mut output, flow);
+        let mut outcomes = [Outcome::Unknown; 3];
+        for index in 0..3 {
+            let trace = engine::evaluate(&revisions[index].snapshot, flow);
+            let finding = Finding::from_trace(&trace, flow.expected);
+            outcomes[index] = trace.outcome;
+            decisions[index] = decisions[index].combine(finding);
+            append_trace(&mut output, ROLES[index], flow, &trace, finding);
+        }
+        append_reconciliation(&mut output, "flow", &flow.name, [
+            compare_outcome(outcomes[0], outcomes[1]),
+            compare_outcome(outcomes[0], outcomes[2]),
+            compare_outcome(outcomes[1], outcomes[2]),
+        ]);
+        report_limit(&output)?;
+    }
+    for index in 0..3 {
+        let _ = writeln!(&mut output, "decision\t{}\t{}", ROLES[index], decisions[index].decision());
+    }
+    report_limit(&output)?;
+    Ok(output)
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::{Action, BranchOutcome, Finding, Outcome, Trace};
+    use super::engine::Branch;
+
+    fn trace(outcomes: &[BranchOutcome]) -> Trace {
+        let mut branches = Vec::new();
+        for &outcome in outcomes {
+            branches.push(Branch { outcome, hops: Vec::new(), reason: "synthetic" });
+        }
+        Trace { outcome: Outcome::Unknown, branches, source_line: None, destination_line: None }
+    }
+
+    #[test]
+    fn branch_evidence_controls_the_finding_in_both_directions() {
+        use BranchOutcome::{Blocked, Reachable, Unknown};
+
+        assert_eq!(Finding::from_trace(&trace(&[Reachable]), Action::Permit).as_str(), "satisfied");
+        assert_eq!(Finding::from_trace(&trace(&[Blocked]), Action::Deny).as_str(), "satisfied");
+        assert_eq!(Finding::from_trace(&trace(&[Blocked, Unknown]), Action::Permit).as_str(), "violated");
+        assert_eq!(Finding::from_trace(&trace(&[Unknown, Reachable]), Action::Deny).as_str(), "violated");
+        assert_eq!(Finding::from_trace(&trace(&[Reachable, Unknown]), Action::Permit).as_str(), "unresolved");
+        assert_eq!(Finding::from_trace(&trace(&[Blocked, Unknown]), Action::Deny).as_str(), "unresolved");
+        assert_eq!(Finding::from_trace(&trace(&[]), Action::Permit).as_str(), "unresolved");
+        assert_eq!(Finding::from_trace(&trace(&[]), Action::Deny).as_str(), "unresolved");
+    }
+
+    #[test]
+    fn decision_labels_follow_finding_precedence() {
+        use Finding::{Satisfied, Unresolved, Violated};
+
+        assert_eq!(Satisfied.combine(Satisfied).decision(), "clear");
+        assert_eq!(Satisfied.combine(Unresolved).decision(), "hold");
+        assert_eq!(Unresolved.combine(Violated).decision(), "block");
+        assert_eq!(Violated.combine(Unresolved).decision(), "block");
+    }
 }

@@ -1,0 +1,17 @@
+branch-lab#show ip route
+Codes: L - local, C - connected, S - static, B - BGP
+       D - EIGRP, O - OSPF, IA - OSPF inter area
+       E1 - OSPF external type 1, E2 - OSPF external type 2
+       * - candidate default
+
+Gateway of last resort is 192.0.2.1 to network 0.0.0.0
+
+S*    0.0.0.0/0 [1/0] via 192.0.2.1
+      192.0.2.0/24 is variably subnetted, 2 subnets, 2 masks
+C        192.0.2.0/24 is directly connected, GigabitEthernet1
+L        192.0.2.9/32 is directly connected, GigabitEthernet1
+O IA  198.51.100.0/24 [110/42] via 192.0.2.2, 00:08:11, GigabitEthernet1
+                      [110/42] via 192.0.2.3, 00:08:09, GigabitEthernet1
+D     198.51.100.128/25 [90/501] via 192.0.2.4, 00:03:31, GigabitEthernet1
+B     203.0.113.0/24 [20/5] via 192.0.2.5, 1d01h
+branch-lab#

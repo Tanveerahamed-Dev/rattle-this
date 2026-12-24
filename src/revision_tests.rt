@@ -1,0 +1,46 @@
+use super::{digest, ingest, report, revision};
+
+#[test]
+fn digest_matches_independent_vectors_across_padding_boundaries() {
+    assert_eq!(digest::sha256(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(digest::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(digest::sha256(&[b'a'; 55]), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+    assert_eq!(digest::sha256(&[b'a'; 56]), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+    assert_eq!(digest::sha256(&[b'a'; 64]), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    assert_eq!(digest::sha256(&[b'a'; 1000]), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+}
+
+#[test]
+fn identity_evidence_conflict_does_not_become_a_forwarding_verdict() {
+    let baseline = "rattle-snapshot 2 lab demo\nnode edge\nendpoint a 192.0.2.1 edge test\nendpoint b 192.0.2.2 edge test\npolicy edge test permit\n";
+    let proposed = "rattle-snapshot 2 lab demo\nnode edge\nendpoint a 192.0.2.1 edge test\nendpoint b 192.0.2.2 edge test\nendpoint other 192.0.2.2 edge test\npolicy edge test permit\n";
+    let observed = "rattle-snapshot 2 lab demo\nnode edge\nendpoint-inventory\nendpoint a 192.0.2.1 edge test\npolicy edge test permit\n";
+    let targets = "rattle-targets 1\nflow x a b tcp 443 permit\n";
+    let revisions = [revision::Revision::parse(baseline).unwrap(), revision::Revision::parse(proposed).unwrap(), revision::Revision::parse(observed).unwrap()];
+    let output = report::reconcile(&revisions, &digest::sha256(targets.as_bytes()), &ingest::parse_targets(targets).unwrap()).unwrap();
+    assert!(output.contains("identity\tproposed\tb\tambiguous\t-\t-\t-\n"));
+    assert!(output.contains("identity-evidence\tproposed\tb\t5\n"));
+    assert!(output.contains("identity\tobserved\tb\tabsent\t-\t-\t-\n"));
+    assert!(output.contains("identity-evidence\tobserved\tb\t3\n"));
+    assert!(output.contains("pair\tendpoint\tb\tbaseline\tobserved\tdifferent\n"));
+    assert!(output.contains("reconciliation\tendpoint\tb\tindeterminate\n"));
+    assert!(output.contains("decision\tbaseline\tclear\n"));
+    assert!(output.contains("decision\tproposed\thold\n"));
+    assert!(output.contains("decision\tobserved\thold\n"));
+}
+
+#[test]
+fn replay_checks_role_order_and_every_hash() {
+    let baseline = revision::Revision::parse("rattle-snapshot 2 lab demo\n# baseline\n").unwrap();
+    let proposed = revision::Revision::parse("rattle-snapshot 2 lab demo\n# proposed\n").unwrap();
+    let observed = revision::Revision::parse("rattle-snapshot 2 lab demo\n# observed\n").unwrap();
+    let expected_targets = digest::sha256(b"target bytes");
+    let plan = format!("rattle-replay 1\nbaseline {}\nproposed {}\nobserved {}\ntargets {}\n",
+        baseline.digest, proposed.digest, observed.digest, expected_targets);
+    let revisions = [baseline, proposed, observed];
+    assert!(revision::verify_plan(&plan, &revisions, &expected_targets).is_ok());
+    assert!(revision::verify_plan(&plan, &revisions, &digest::sha256(b"changed")).is_err());
+    let reversed_plan = format!("rattle-replay 1\nproposed {}\nbaseline {}\nobserved {}\ntargets {}\n",
+        revisions[1].digest, revisions[0].digest, revisions[2].digest, expected_targets);
+    assert!(revision::verify_plan(&reversed_plan, &revisions, &expected_targets).is_err());
+}

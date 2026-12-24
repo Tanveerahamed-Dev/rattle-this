@@ -4,15 +4,25 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 
+mod digest;
 mod engine;
 mod ingest;
 mod model;
 mod report;
+mod revision;
+mod rib;
+mod rib_receipt;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod revision_tests;
+#[cfg(test)]
+mod rib_tests;
+#[cfg(test)]
+mod rib_receipt_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS";
+const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE";
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -34,9 +44,45 @@ fn load_targets(path: &str) -> Result<Vec<model::Flow>, String> {
     ingest::parse_targets(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
 }
 
+fn load_revision(path: &str) -> Result<revision::Revision, String> {
+    revision::Revision::parse(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
+}
+
+fn reconcile_inputs(paths: [&str; 3], targets_path: &str, plan_path: Option<&str>) -> Result<String, String> {
+    let revisions = [load_revision(paths[0])?, load_revision(paths[1])?, load_revision(paths[2])?];
+    let targets = read_input(targets_path)?;
+    let targets_digest = digest::sha256(targets.as_bytes());
+    if let Some(path) = plan_path {
+        revision::verify_plan(&read_input(path)?, &revisions, &targets_digest)
+            .map_err(|error| format!("{}: {}", path, error))?;
+    }
+    let flows = ingest::parse_targets(&targets).map_err(|error| format!("{}: {}", targets_path, error))?;
+    report::reconcile(&revisions, &targets_digest, &flows)
+}
+
+fn validate_rib_profile(profile: &str) -> Result<(), String> {
+    if profile != rib::PROFILE {
+        return Err(String::from("expected RIB profile ios-xe-ipv4-default"));
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<String, String> {
     match args {
         [command] if command == "--help" || command == "-h" => Ok(format!("{}\n", USAGE)),
+        [command, profile, path] if command == "inspect-rib" => {
+            validate_rib_profile(profile)?;
+            rib::inspect(&read_input(path)?).map_err(|error| format!("{}: {}", path, error))
+        }
+        [command, profile, metadata, capture] if command == "seal-rib" => {
+            validate_rib_profile(profile)?;
+            rib_receipt::seal(&read_input(metadata)?, &read_input(capture)?)
+        }
+        [command, digest, receipt, metadata, capture] if command == "reopen-rib" => {
+            let text = read_input(receipt)?;
+            let trusted = rib_receipt::TrustedReceipt::check(digest, &text)?;
+            trusted.reopen(&read_input(metadata)?, &read_input(capture)?)
+        }
         [command, snapshot_path, targets_path] if command == "explain" => {
             let snapshot = load_snapshot(snapshot_path)?;
             let targets = load_targets(targets_path)?;
@@ -45,8 +91,17 @@ fn run(args: &[String]) -> Result<String, String> {
         [command, before_path, after_path, targets_path] if command == "compare" => {
             let before = load_snapshot(before_path)?;
             let after = load_snapshot(after_path)?;
+            if before.namespace != after.namespace {
+                return Err(String::from("comparison requires matching snapshot namespaces"));
+            }
             let targets = load_targets(targets_path)?;
             Ok(report::compare(&before, &after, &targets))
+        }
+        [command, baseline, proposed, observed, targets] if command == "reconcile" => {
+            reconcile_inputs([baseline.as_str(), proposed.as_str(), observed.as_str()], targets, None)
+        }
+        [command, plan, baseline, proposed, observed, targets] if command == "replay" => {
+            reconcile_inputs([baseline.as_str(), proposed.as_str(), observed.as_str()], targets, Some(plan.as_str()))
         }
         _ => Err(USAGE.to_string()),
     }

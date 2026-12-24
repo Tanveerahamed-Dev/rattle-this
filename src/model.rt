@@ -57,6 +57,8 @@ impl Prefix {
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub name: String,
+    pub namespace: Option<String>,
+    pub endpoint_inventory_line: Option<usize>,
     pub nodes: Vec<Node>,
     pub endpoints: Vec<Endpoint>,
     pub route_tables: Vec<RouteTable>,
@@ -79,6 +81,63 @@ pub struct Endpoint {
     pub node: String,
     pub vrf: String,
     pub line: usize,
+}
+
+impl Endpoint {
+    pub fn same_location(&self, other: &Endpoint) -> bool {
+        self.address == other.address && self.node == other.node && self.vrf == other.vrf
+    }
+
+    pub fn address_text(&self) -> String {
+        let [a, b, c, d] = self.address.to_be_bytes();
+        format!("{}.{}.{}.{}", a, b, c, d)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Identity<'a> {
+    Present(&'a Endpoint),
+    Absent,
+    Unknown,
+    Ambiguous,
+}
+
+pub struct Binding<'a> {
+    pub identity: Identity<'a>,
+    pub evidence: Vec<usize>,
+}
+
+impl Snapshot {
+    pub fn binding(&self, name: &str) -> Binding<'_> {
+        if self.namespace.is_none() {
+            return match self.endpoints.iter().find(|item| item.name == name) {
+                Some(endpoint) => Binding { identity: Identity::Present(endpoint), evidence: vec![endpoint.line] },
+                None => Binding { identity: Identity::Unknown, evidence: Vec::new() },
+            };
+        }
+        let claims: Vec<&Endpoint> = self.endpoints.iter().filter(|item| item.name == name).collect();
+        let first = match claims.first() {
+            Some(first) => *first,
+            None => return match self.endpoint_inventory_line {
+                Some(line) => Binding { identity: Identity::Absent, evidence: vec![line] },
+                None => Binding { identity: Identity::Unknown, evidence: Vec::new() },
+            },
+        };
+
+        let mut ambiguous = false;
+        let mut evidence = Vec::new();
+        for endpoint in &self.endpoints {
+            if endpoint.name == name {
+                evidence.push(endpoint.line);
+                ambiguous |= !first.same_location(endpoint);
+            } else if claims.iter().any(|claim| claim.address == endpoint.address && claim.vrf == endpoint.vrf) {
+                evidence.push(endpoint.line);
+                ambiguous = true;
+            }
+        }
+        let identity = if ambiguous { Identity::Ambiguous } else { Identity::Present(first) };
+        Binding { identity, evidence }
+    }
 }
 
 #[derive(Debug)]
