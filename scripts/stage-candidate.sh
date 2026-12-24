@@ -29,6 +29,25 @@ install -m 0755 -- "$binary" candidate/rattle-this
     printf 'compiler_sha256=%s\n' "$compiler_digest"
 } > candidate/build.txt
 install -m 0644 -- MODULE.bazel.lock candidate/MODULE.bazel.lock
-(cd candidate && sha256sum -- rattle-this build.txt MODULE.bazel.lock > SHA256SUMS)
+
+upstream=.toolchain/upstream
+notice_files=$(git -C "$upstream" ls-tree -r --name-only "$compiler_revision" -- \
+    rattle/library rattle/third_party/rust rattle/third_party/compiler-builtins)
+for notice in LICENSE NOTICE rattle/LICENSE rattle/NOTICE; do
+    install -D -m 0644 -- "$upstream/$notice" "candidate/notices/$notice"
+done
+while IFS= read -r file; do
+    case "${file##*/}" in
+        LICENSE*|NOTICE*|COPYRIGHT*|COPYING|COPYING.*|CREDITS*)
+            install -D -m 0644 -- "$upstream/$file" "candidate/notices/$file"
+            ;;
+    esac
+done <<< "$notice_files"
+
+(
+    cd candidate
+    sha256sum -- rattle-this build.txt MODULE.bazel.lock > SHA256SUMS
+    find notices -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum -- >> SHA256SUMS
+)
 bash scripts/record-case.sh candidate/campus-case candidate/rattle-this \
     fixtures/campus-before.snapshot fixtures/campus-after.snapshot fixtures/campus.targets
