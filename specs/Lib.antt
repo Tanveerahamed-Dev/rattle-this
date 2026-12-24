@@ -1,0 +1,7 @@
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, beq, cond
+from std.Option use Option, none, some
+
+abbrev pub branch_rank : Bool → Option Bool → ℕ
+branch_rank _ none = 1
+branch_rank expected (some observed) = cond (beq expected observed) 0 2

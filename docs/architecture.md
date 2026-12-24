@@ -41,6 +41,8 @@ An expected `permit` requires delivery on every selected branch. An expected `de
 
 The decision covers the supplied target list. Use the branch reasons and evidence lines to locate the forwarding or policy decision behind it.
 
+`explain`, `compare`, and `reconcile` use the same branch classifier and precedence step. The Rattle build checks their contracts in [the report implementation](../src/report.rt) against the [AnTT branch specification](../specs/Lib.antt). The classifier ranks agreement as `0`, unresolved evidence as `1`, and a counterexample as `2`. The precedence step returns the larger rank. An empty internal trace is unresolved. The contracts cover the two scalar functions. The decision adapters, traversal, and report serialization are exercised by runtime checks. Forwarding correctness and observation completeness remain separate obligations.
+
 ## Scope
 
 | Area | Initial model | Additional work |
