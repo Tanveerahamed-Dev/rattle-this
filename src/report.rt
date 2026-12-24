@@ -1,11 +1,34 @@
 use std::fmt::Write;
 
-use super::engine::{self, Outcome, Trace};
+use super::engine::{self, BranchOutcome, Outcome, Trace};
 use super::model::{Action, Flow, Identity, Snapshot};
 use super::revision::{Revision, ROLES};
 
 const MAX_RECONCILE_REPORT_BYTES: usize = 32 * 1024 * 1024;
 const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+const SATISFIED_RANK: u8 = 0;
+const UNRESOLVED_RANK: u8 = 1;
+const VIOLATED_RANK: u8 = 2;
+
+#[total]
+fn branch_rank(expected_permit: bool, observed_permit: Option<bool>) -> u8
+    ensures { result ≡ specs.branch_rank expected_permit observed_permit }
+{
+    match (expected_permit, observed_permit) {
+        (true, Some(true)) => SATISFIED_RANK,
+        (false, Some(false)) => SATISFIED_RANK,
+        (true, Some(false)) => VIOLATED_RANK,
+        (false, Some(true)) => VIOLATED_RANK,
+        (_, None) => UNRESOLVED_RANK,
+    }
+}
+
+#[total]
+fn combine_rank(left: u8, right: u8) -> u8
+    ensures { result ≡ max left right }
+{
+    if left < right { right } else { left }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finding {
@@ -16,16 +39,35 @@ enum Finding {
 
 impl Finding {
     fn from_trace(trace: &Trace, expected: Action) -> Finding {
-        let witness = match expected {
-            Action::Permit => Outcome::Blocked,
-            Action::Deny => Outcome::Reachable,
-        };
-        if trace.branches.iter().any(|branch| branch.outcome == witness) {
-            Finding::Violated
-        } else if trace.outcome == Outcome::Unknown {
-            Finding::Unresolved
-        } else {
-            Finding::Satisfied
+        if trace.branches.is_empty() {
+            return Finding::Unresolved;
+        }
+        let expected_permit = expected == Action::Permit;
+        let mut rank = SATISFIED_RANK;
+        for branch in &trace.branches {
+            let observed_permit = match branch.outcome {
+                BranchOutcome::Reachable => Some(true),
+                BranchOutcome::Blocked => Some(false),
+                BranchOutcome::Unknown => None,
+            };
+            rank = combine_rank(rank, branch_rank(expected_permit, observed_permit));
+        }
+        Finding::from_rank(rank)
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Finding::Satisfied => SATISFIED_RANK,
+            Finding::Unresolved => UNRESOLVED_RANK,
+            Finding::Violated => VIOLATED_RANK,
+        }
+    }
+
+    fn from_rank(rank: u8) -> Finding {
+        match rank {
+            SATISFIED_RANK => Finding::Satisfied,
+            VIOLATED_RANK => Finding::Violated,
+            _ => Finding::Unresolved,
         }
     }
 
@@ -38,11 +80,7 @@ impl Finding {
     }
 
     fn combine(self, other: Finding) -> Finding {
-        match (self, other) {
-            (Finding::Violated, _) | (_, Finding::Violated) => Finding::Violated,
-            (Finding::Unresolved, _) | (_, Finding::Unresolved) => Finding::Unresolved,
-            (Finding::Satisfied, Finding::Satisfied) => Finding::Satisfied,
-        }
+        Finding::from_rank(combine_rank(self.rank(), other.rank()))
     }
 
     fn decision(self) -> &'static str {
@@ -81,7 +119,7 @@ fn append_trace(output: &mut String, role: &str, flow: &Flow, trace: &Trace, fin
             role,
             flow.name,
             branch_number,
-            branch.outcome.as_str(),
+            branch.outcome.as_outcome().as_str(),
             branch.reason
         );
         for (hop_index, hop) in branch.hops.iter().enumerate() {
@@ -306,4 +344,42 @@ pub fn reconcile(revisions: &[Revision; 3], targets_digest: &str, flows: &[Flow]
     }
     report_limit(&output)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::{Action, BranchOutcome, Finding, Outcome, Trace};
+    use super::engine::Branch;
+
+    fn trace(outcomes: &[BranchOutcome]) -> Trace {
+        let mut branches = Vec::new();
+        for &outcome in outcomes {
+            branches.push(Branch { outcome, hops: Vec::new(), reason: "synthetic" });
+        }
+        Trace { outcome: Outcome::Unknown, branches, source_line: None, destination_line: None }
+    }
+
+    #[test]
+    fn branch_evidence_controls_the_finding_in_both_directions() {
+        use BranchOutcome::{Blocked, Reachable, Unknown};
+
+        assert_eq!(Finding::from_trace(&trace(&[Reachable]), Action::Permit).as_str(), "satisfied");
+        assert_eq!(Finding::from_trace(&trace(&[Blocked]), Action::Deny).as_str(), "satisfied");
+        assert_eq!(Finding::from_trace(&trace(&[Blocked, Unknown]), Action::Permit).as_str(), "violated");
+        assert_eq!(Finding::from_trace(&trace(&[Unknown, Reachable]), Action::Deny).as_str(), "violated");
+        assert_eq!(Finding::from_trace(&trace(&[Reachable, Unknown]), Action::Permit).as_str(), "unresolved");
+        assert_eq!(Finding::from_trace(&trace(&[Blocked, Unknown]), Action::Deny).as_str(), "unresolved");
+        assert_eq!(Finding::from_trace(&trace(&[]), Action::Permit).as_str(), "unresolved");
+        assert_eq!(Finding::from_trace(&trace(&[]), Action::Deny).as_str(), "unresolved");
+    }
+
+    #[test]
+    fn decision_labels_follow_finding_precedence() {
+        use Finding::{Satisfied, Unresolved, Violated};
+
+        assert_eq!(Satisfied.combine(Satisfied).decision(), "clear");
+        assert_eq!(Satisfied.combine(Unresolved).decision(), "hold");
+        assert_eq!(Unresolved.combine(Violated).decision(), "block");
+        assert_eq!(Violated.combine(Unresolved).decision(), "block");
+    }
 }
