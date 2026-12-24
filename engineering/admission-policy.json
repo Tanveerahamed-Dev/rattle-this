@@ -15,7 +15,7 @@
     "BUILD.bazel": "7d94046cffd7d5b4349d987f8b1453c02be7a04bcfd2a2bab42a6d8cd8193e41",
     "MODULE.bazel": "c5bbdb8de231e5e99b1ff987e22506e1ce1f1c2683bc1122adfea5da3fc7eae8",
     "MODULE.bazel.lock": "d27c0baad0207070a6e24a86d7eca7ea514d02cc7938c37bd2981ca037b10665",
-    "docs/admission.md": "ad3b7c351b8392cf6347ffddf3d6c9c064d4fe7708a2d0554ee911a2c1967ca1",
+    "docs/admission.md": "7fb219ed716977a65382fd619cd346b6f7d2845d29bd50e08351c2c15667fd8d",
     "docs/engineering.md": "b1fe3d3afd2e57158cd44263e657bb9f1cc0ae36dd8fa29682b5d854c9f73989",
     "engineering/check_admission.py": "f169676411729909184fb65150f8ccf057ab6622278040bb4226c00fe66d0d8d",
     "engineering/check_receipt.py": "5b1a211896bbb21fbf30ef2dca3be6a5d064392240a97a12e93cd51a6337cfb0",
