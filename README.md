@@ -40,7 +40,10 @@ bash scripts/smoke-adjacency.sh
 bash scripts/smoke-prefix-adjacency.sh
 bash scripts/smoke-loadbalance.sh
 bash scripts/smoke-nested-loadbalance.sh
+bash scripts/smoke-nested-comparison.sh
 ```
+
+To compare two saved observations of the same IPv4 prefix, use [the nested load-balance comparison examples](docs/ios-xe-nested-comparison.md). They show how to distinguish child order, local bucket targets and per-plane changes while preserving both original reports.
 
 Fixture tests check expected outcomes for specific inputs. A formal proof checks a stated property under its assumptions. Rattle checks proof obligations over its intermediate representation and relies on a trusted front end. A build using `--unproved` skips those obligations. [Rattle verification model](https://github.com/anthropics/rattle#overview) · [Unproved builds](https://github.com/anthropics/rattle/tree/main/rattle#building-without-proofs)
 

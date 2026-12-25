@@ -1,0 +1,394 @@
+use super::digest;
+use super::nested::{Inputs, observe, prepare};
+use super::nested_compare_facts::{Acquisitions, Adjacency, GroupFacts, Observation, Plane};
+use std::fmt::Write;
+
+pub(crate) fn compare(profile: &str, paths: &[String]) -> Result<String, String> {
+    let separator = paths
+        .iter()
+        .position(|path| path == "--after")
+        .ok_or_else(|| String::from("comparison requires --after"))?;
+    let later = &paths[separator + 1..];
+    if later.iter().any(|path| path == "--after") {
+        return Err(String::from("comparison requires exactly one --after"));
+    }
+
+    // Preflight both sides before opening even the first prefix source.
+    let left = inputs(profile, &paths[..separator])?;
+    let right = inputs(profile, later)?;
+    let before = observe(left).map_err(|error| format!("before: {}", error))?;
+    let after = observe(right).map_err(|error| format!("after: {}", error))?;
+    if before.scope != after.scope {
+        return Err(String::from(
+            "comparison requires matching prefix, prompt and operator context",
+        ));
+    }
+    before.acquisitions.check_successor(&after.acquisitions)?;
+    report(profile, &before, &after)
+}
+
+fn inputs<'a>(profile: &'a str, paths: &'a [String]) -> Result<Inputs<'a>, String> {
+    let [source, capture, count, files @ ..] = paths else {
+        let message = "each comparison side requires a complete nested observation";
+        return Err(String::from(message));
+    };
+    prepare(profile, source, capture, count, files)
+}
+
+enum Side {
+    Before,
+    After,
+}
+
+enum Presence<'a, T> {
+    Both(&'a T, &'a T),
+    Only(Side),
+}
+
+// Keys are unique within a validated graph. Each union is bounded by 16 groups
+// or 114 adjacencies, regardless of how many different paths share a leaf.
+fn align<'a, T>(before: &'a [(u64, T)], after: &'a [(u64, T)]) -> Vec<(u64, Presence<'a, T>)> {
+    let mut rows = Vec::new();
+    for (id, first) in before {
+        let presence = match after.iter().find(|entry| entry.0 == *id) {
+            Some((_, second)) => Presence::Both(first, second),
+            None => Presence::Only(Side::Before),
+        };
+        rows.push((*id, presence));
+    }
+    for (id, _) in after {
+        if !before.iter().any(|entry| entry.0 == *id) {
+            rows.push((*id, Presence::Only(Side::After)));
+        }
+    }
+    rows.sort_unstable_by_key(|entry| entry.0);
+    rows
+}
+
+struct Differences {
+    before: String,
+    after: String,
+}
+
+impl Differences {
+    fn new() -> Differences {
+        Differences {
+            before: String::new(),
+            after: String::new(),
+        }
+    }
+
+    fn record(&mut self, id: u64, side: Side) -> &'static str {
+        let (ids, label) = match side {
+            Side::Before => (&mut self.before, "before-only"),
+            Side::After => (&mut self.after, "after-only"),
+        };
+        if !ids.is_empty() {
+            ids.push(',');
+        }
+        let _ = write!(ids, "{}", id);
+        label
+    }
+
+    fn write(&self, out: &mut String, key: &str) {
+        let _ = writeln!(
+            out,
+            "{}-before-only\t{}\n{}-after-only\t{}",
+            key,
+            if self.before.is_empty() {
+                "-"
+            } else {
+                self.before.as_str()
+            },
+            key,
+            if self.after.is_empty() {
+                "-"
+            } else {
+                self.after.as_str()
+            },
+        );
+    }
+}
+
+fn report(profile: &str, before: &Observation, after: &Observation) -> Result<String, String> {
+    let mut out = format!(
+        "rattle-nested-loadbalance-comparison\t1\nreader\tios-xe-ipv4-nested-loadbalance-comparison\t1\nprofile\t{}\ntier\toperator-supplied\nprefix\t{}\n",
+        profile, before.scope.cidr,
+    );
+    write_times(&mut out, "before", &before.acquisitions);
+    write_times(&mut out, "after", &after.acquisitions);
+    let _ = writeln!(
+        out,
+        "match-scope\ttyped-numeric-keys\nprefix-capture-digest\t{}\nroot-group\t{}\t{}\t{}",
+        comparison(before.prefix_digest == after.prefix_digest),
+        before.root,
+        after.root,
+        comparison(before.root == after.root),
+    );
+    out.push_str("group-columns\tid\tpresence\tcapture-digest\tmembership");
+    out.push_str("\tsequence\tbucket-targets\tfactor\tdescendants\n");
+    let mut groups = Differences::new();
+    for (id, presence) in align(&before.groups, &after.groups) {
+        match presence {
+            Presence::Both(first, second) => write_group(&mut out, id, first, second)?,
+            Presence::Only(side) => {
+                let label = groups.record(id, side);
+                let _ = writeln!(out, "group\t{}\t{}\t-\t-\t-\t-\t-\t-", id, label);
+            }
+        }
+    }
+    out.push_str("adjacency-columns\tid\tpresence\thardware-handle\n");
+    out.push_str("plane-columns\tid\tplane\tcapture-digest\tinterface");
+    out.push_str("\tinterface-index-or-uidb\tnext-hop\tmtu\tencapsulation\n");
+    let mut adjacencies = Differences::new();
+    for (id, presence) in align(&before.adjacencies, &after.adjacencies) {
+        match presence {
+            Presence::Both(first, second) => write_adjacency(&mut out, id, first, second)?,
+            Presence::Only(side) => {
+                let label = adjacencies.record(id, side);
+                let _ = writeln!(out, "adjacency\t{}\t{}\t-", id, label);
+            }
+        }
+    }
+    groups.write(&mut out, "groups");
+    adjacencies.write(&mut out, "adjacencies");
+    embed(&mut out, "before", &before.report);
+    embed(&mut out, "after", &after.report);
+    out.push_str("identity-continuity\tunknown\nflow-selection\tunknown\n");
+    out.push_str("forwarding\tunknown\ncoverage\tpartial\n");
+    Ok(out)
+}
+
+fn write_times(out: &mut String, side: &str, times: &Acquisitions) {
+    let _ = writeln!(
+        out,
+        "{}\t{}\t{}\t{}",
+        side, times.set, times.start, times.end
+    );
+}
+
+fn comparison(equal: bool) -> &'static str {
+    if equal { "same" } else { "different" }
+}
+
+fn write_group(
+    out: &mut String,
+    id: u64,
+    first: &GroupFacts,
+    second: &GroupFacts,
+) -> Result<(), String> {
+    // The reader has already excluded duplicate typed members from either list.
+    let same_members = first.children.len() == second.children.len()
+        && first
+            .children
+            .iter()
+            .all(|child| second.children.contains(child));
+    let (buckets, factor) = match (&first.bucket_map, &second.bucket_map) {
+        (Some(a), Some(b)) => (
+            comparison(a.targets == b.targets),
+            comparison(a.factor == b.factor),
+        ),
+        (None, None) => ("unknown", "unknown"),
+        _ => return Err(String::from("incompatible nested group profiles")),
+    };
+    let _ = writeln!(
+        out,
+        "group\t{}\tboth\t{}\t{}\t{}\t{}\t{}\t{}",
+        id,
+        comparison(first.digest == second.digest),
+        comparison(same_members),
+        comparison(first.children == second.children),
+        buckets,
+        factor,
+        comparison(first.descendants == second.descendants),
+    );
+    Ok(())
+}
+
+fn write_adjacency(
+    out: &mut String,
+    id: u64,
+    first: &Adjacency,
+    second: &Adjacency,
+) -> Result<(), String> {
+    match (first, second) {
+        (Adjacency::F0(a), Adjacency::F0(b)) => {
+            let _ = writeln!(out, "adjacency\t{}\tboth\t-", id);
+            write_plane(out, id, "f0", a, b);
+        }
+        (
+            Adjacency::Router { handle, esp, qfp },
+            Adjacency::Router {
+                handle: later,
+                esp: later_esp,
+                qfp: later_qfp,
+            },
+        ) => {
+            let _ = writeln!(
+                out,
+                "adjacency\t{}\tboth\t{}",
+                id,
+                comparison(handle == later)
+            );
+            write_plane(out, id, "esp", esp, later_esp);
+            write_plane(out, id, "qfp", qfp, later_qfp);
+        }
+        _ => return Err(String::from("incompatible nested adjacency profiles")),
+    }
+    Ok(())
+}
+
+fn write_plane(out: &mut String, id: u64, name: &str, first: &Plane, second: &Plane) {
+    let index = match (first.index, second.index) {
+        (Some(a), Some(b)) => comparison(a == b),
+        _ => "unknown",
+    };
+    let _ = writeln!(
+        out,
+        "plane\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        id,
+        name,
+        comparison(first.digest == second.digest),
+        comparison(first.interface == second.interface),
+        index,
+        comparison(first.next_hop == second.next_hop),
+        comparison(first.mtu == second.mtu),
+        comparison(first.encap == second.encap),
+    );
+}
+
+fn embed(out: &mut String, side: &str, evidence: &str) {
+    let _ = writeln!(
+        out,
+        "{}-report\t{}\t{}",
+        side,
+        evidence.len(),
+        digest::sha256(evidence.as_bytes()),
+    );
+    out.push_str(evidence);
+    let _ = writeln!(out, "end-{}-report", side);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::loadbalance_group::nested_loadinfo;
+    use super::{
+        Adjacency, GroupFacts, Plane, Presence, Side, align, compare, digest, write_adjacency,
+        write_group,
+    };
+
+    #[test]
+    fn both_operand_lists_are_checked_before_opening_paths() {
+        let mut args = vec![String::from("no-such-file"); 11];
+        args[2] = String::from("2");
+        assert!(
+            compare("catalyst-f0", &args)
+                .unwrap_err()
+                .contains("--after")
+        );
+        args.push(String::from("--after"));
+        for _ in 0..11 {
+            args.push(String::from("no-such-file"));
+        }
+        args[14] = String::from("02");
+        assert!(
+            compare("catalyst-f0", &args)
+                .unwrap_err()
+                .contains("canonical group count")
+        );
+        args[14] = String::from("2");
+        args.push(String::from("extra"));
+        assert!(
+            compare("catalyst-f0", &args)
+                .unwrap_err()
+                .contains("complete bounded")
+        );
+        args.push(String::from("--after"));
+        assert!(
+            compare("catalyst-f0", &args)
+                .unwrap_err()
+                .contains("exactly one")
+        );
+    }
+
+    #[test]
+    fn alignment_uses_unsigned_ids_and_keeps_unmatched_keys() {
+        let first = [(4294967295, 3), (101, 9), (2, 8)];
+        let second = [(11, 3), (2, 4)];
+        let rows = align(&first, &second);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].0, 2);
+        assert!(matches!(&rows[0].1, Presence::Both(8, 4)));
+        assert_eq!(rows[1].0, 11);
+        assert!(matches!(&rows[1].1, Presence::Only(Side::After)));
+        assert_eq!(rows[2].0, 101);
+        assert_eq!(rows[3].0, 4294967295);
+        assert!(matches!(&rows[3].1, Presence::Only(Side::Before)));
+    }
+
+    fn group(types: &str, buckets: &str, factor: &str) -> GroupFacts {
+        let capture = format!(
+            "edge#show platform software loadinfo switch active f0 index 31\nNumber of loadinfo objects: 2\nIndex: 31, Flags: unknown, Hash Algorithm: , Number of Paths: 2, Number of buckets: 3\nAnti-polarising Factor: {}\nNext Object Type: {}\nNext obj handle: 0x7, 7\nHash Buckets: {}\nColor Buckets Map: 0, 0, 0\naom id: 1, HW handle: (nil)\n",
+            factor, types, buckets,
+        );
+        let mut facts = GroupFacts::new(
+            &digest::sha256(capture.as_bytes()),
+            nested_loadinfo(&capture).unwrap(),
+        );
+        facts.descendants = vec![7, 99];
+        facts
+    }
+
+    #[test]
+    fn bucket_targets_use_local_typed_members_and_numeric_factors() {
+        let first = group("OBJ_LOADBALANCE, OBJ_ADJACENCY", "0, 1, 0", "0x00aB");
+        let reordered = group("OBJ_ADJACENCY, OBJ_LOADBALANCE", "1, 0, 1", "0xAB");
+        let mut changed = group("OBJ_LOADBALANCE, OBJ_ADJACENCY", "1, 0, 0", "0xac");
+        changed.descendants = vec![7, 100];
+        let mut row = String::new();
+        write_group(&mut row, 31, &first, &reordered).unwrap();
+        assert_eq!(
+            row,
+            "group\t31\tboth\tdifferent\tsame\tdifferent\tsame\tsame\tsame\n"
+        );
+        let mut row = String::new();
+        write_group(&mut row, 31, &first, &changed).unwrap();
+        assert_eq!(
+            row,
+            "group\t31\tboth\tdifferent\tsame\tsame\tdifferent\tdifferent\tdifferent\n"
+        );
+    }
+
+    fn plane(index: Option<u32>, next_hop: u32) -> Plane {
+        Plane {
+            digest: digest::sha256(&next_hop.to_be_bytes()),
+            interface: String::from("Vlan7"),
+            index,
+            next_hop,
+            mtu: 1500,
+            encap: [0; 14],
+        }
+    }
+
+    #[test]
+    fn router_changes_stay_on_their_planes_and_absent_uidbs_remain_unknown() {
+        let first = Adjacency::Router {
+            handle: 1,
+            esp: plane(Some(7), 1),
+            qfp: plane(None, 2),
+        };
+        for index in [None, Some(0)] {
+            let second = Adjacency::Router {
+                handle: u64::MAX,
+                esp: plane(Some(8), 3),
+                qfp: plane(index, 4),
+            };
+            let mut rows = String::new();
+            write_adjacency(&mut rows, 7, &first, &second).unwrap();
+            assert_eq!(
+                rows,
+                "adjacency\t7\tboth\tdifferent\nplane\t7\tesp\tdifferent\tsame\tdifferent\tdifferent\tsame\tsame\nplane\t7\tqfp\tdifferent\tsame\tunknown\tdifferent\tsame\tsame\n"
+            );
+        }
+    }
+}

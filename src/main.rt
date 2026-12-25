@@ -16,6 +16,8 @@ mod loadbalance;
 mod loadbalance_group;
 mod model;
 mod nested;
+mod nested_compare;
+mod nested_compare_facts;
 mod nested_graph;
 mod prefix_adjacency;
 mod qfp;
@@ -50,7 +52,33 @@ mod loadbalance_tests;
 #[cfg(test)]
 mod nested_tests;
 
-const USAGE: &str = "Usage:\n  rattle-this explain SNAPSHOT TARGETS\n  rattle-this compare BEFORE AFTER TARGETS\n  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE\n  rattle-this inspect-qfp ios-xe-ipv4-qfp-prefix-exact CAPTURE\n  rattle-this correlate-qfp BEFORE_METADATA BEFORE_CAPTURE AFTER_METADATA AFTER_CAPTURE\n  rattle-this correlate-adjacency ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE\n  rattle-this correlate-prefix-adjacency PREFIX_SOURCE PREFIX_CAPTURE ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE\n  rattle-this resolve-loadbalance catalyst-f0 PREFIX_SOURCE PREFIX_CAPTURE GROUP_SOURCE GROUP_CAPTURE ADJ_SOURCE ADJ_CAPTURE [ADJ_SOURCE ADJ_CAPTURE ...]\n  rattle-this resolve-loadbalance esp-qfp PREFIX_SOURCE PREFIX_CAPTURE GROUP_SOURCE GROUP_CAPTURE ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE [ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE ...]\n  rattle-this resolve-nested-loadbalance PROFILE PREFIX_SOURCE PREFIX_CAPTURE GROUP_COUNT (GROUP_SOURCE GROUP_CAPTURE)... LEAF_BUNDLES...";
+const USAGE: &str = concat!(
+    "Usage:\n",
+    "  rattle-this explain SNAPSHOT TARGETS\n",
+    "  rattle-this compare BEFORE AFTER TARGETS\n",
+    "  rattle-this reconcile BASELINE PROPOSED OBSERVED TARGETS\n",
+    "  rattle-this replay PLAN BASELINE PROPOSED OBSERVED TARGETS\n",
+    "  rattle-this inspect-rib ios-xe-ipv4-default CAPTURE\n",
+    "  rattle-this seal-rib ios-xe-ipv4-default METADATA CAPTURE\n",
+    "  rattle-this reopen-rib TRUSTED_SHA256 RECEIPT METADATA CAPTURE\n",
+    "  rattle-this inspect-cef ios-xe-ipv4-default-cef CAPTURE\n",
+    "  rattle-this inspect-fp ios-xe-ipv4-esp-fp-detail CAPTURE\n",
+    "  rattle-this inspect-qfp ios-xe-ipv4-qfp-prefix-exact CAPTURE\n",
+    "  rattle-this correlate-qfp BEFORE_METADATA BEFORE_CAPTURE",
+    " AFTER_METADATA AFTER_CAPTURE\n",
+    "  rattle-this correlate-adjacency ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE\n",
+    "  rattle-this correlate-prefix-adjacency PREFIX_SOURCE PREFIX_CAPTURE",
+    " ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE\n",
+    "  rattle-this resolve-loadbalance catalyst-f0 PREFIX_SOURCE PREFIX_CAPTURE",
+    " GROUP_SOURCE GROUP_CAPTURE ADJ_SOURCE ADJ_CAPTURE [ADJ_SOURCE ADJ_CAPTURE ...]\n",
+    "  rattle-this resolve-loadbalance esp-qfp PREFIX_SOURCE PREFIX_CAPTURE",
+    " GROUP_SOURCE GROUP_CAPTURE",
+    " ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE",
+    " [ESP_SOURCE ESP_CAPTURE QFP_SOURCE QFP_CAPTURE ...]\n",
+    "  rattle-this resolve-nested-loadbalance PROFILE PREFIX_SOURCE PREFIX_CAPTURE",
+    " GROUP_COUNT (GROUP_SOURCE GROUP_CAPTURE)... LEAF_BUNDLES...\n",
+    "  rattle-this compare-nested-loadbalance PROFILE BEFORE --after AFTER",
+);
 
 fn read_input(path: &str) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("{}: {}", path, error))?;
@@ -100,6 +128,9 @@ fn run(args: &[String]) -> Result<String, String> {
         [command] if command == "--help" || command == "-h" => Ok(format!("{}\n", USAGE)),
         [command, profile, paths @ ..] if command == "resolve-loadbalance" => {
             loadbalance::resolve(profile, paths)
+        }
+        [command, profile, paths @ ..] if command == "compare-nested-loadbalance" => {
+            nested_compare::compare(profile, paths)
         }
         [command, profile, prefix_source, prefix_capture, group_count, paths @ ..]
             if command == "resolve-nested-loadbalance" =>
