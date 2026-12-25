@@ -1,0 +1,312 @@
+use std::fmt::Write;
+
+use super::adjacency::{
+    Source, read_pair, source, write_context, write_pair_observations, write_source,
+};
+use super::adjacency_capture::{f0, u32_value};
+use super::loadbalance::{Profile, check_context, check_prompt, write_f0};
+use super::loadbalance_group::{nested_loadinfo, nested_roster, write_nested_detail};
+use super::nested_graph::{self, Edge, GroupNode, Plan};
+use super::prefix_adjacency::{parse_prefix, write_evidence};
+use super::read_input;
+
+struct Basis<'a> {
+    prefix: &'a Source<'a>,
+    hostname: &'a str,
+    cidr: &'a str,
+    root_id: u64,
+}
+
+struct Resolution {
+    acquisitions: Vec<String>,
+    handles: Vec<u64>,
+    leaf_reports: Vec<Option<String>>,
+}
+
+pub(crate) fn resolve(
+    name: &str,
+    prefix_source: &str,
+    prefix_capture: &str,
+    group_count: &str,
+    paths: &[String],
+) -> Result<String, String> {
+    let (profile, membership) = match name {
+        "catalyst-f0" => (Profile::CatalystF0, "synthetic-loadinfo"),
+        "esp-qfp" => (Profile::EspQfp, "operator-roster"),
+        _ => {
+            return Err(String::from(
+                "expected nested loadbalance profile catalyst-f0 or esp-qfp",
+            ));
+        }
+    };
+    let count = match u32_value(group_count) {
+        Some(number @ 2..=8) => number as usize,
+        _ => {
+            return Err(String::from(
+                "nested loadbalance requires canonical group count 2 through 8",
+            ));
+        }
+    };
+    let width = profile.width();
+    let group_paths = 2 * count;
+    if paths.len() < group_paths + 2 * width
+        || paths.len() > group_paths + (7 * count + 1) * width
+        || (paths.len() - group_paths) % width != 0
+    {
+        return Err(String::from(
+            "nested loadbalance requires complete bounded group pairs and leaf bundles",
+        ));
+    }
+    let supplied_leaves = (paths.len() - group_paths) / width;
+    let metadata = read_input(prefix_source)?;
+    let capture = read_input(prefix_capture)?;
+    let first =
+        source("prefix", &metadata, &capture).map_err(|error| format!("prefix: {}", error))?;
+    let prefix =
+        parse_prefix(&capture, profile.layout()).map_err(|error| format!("prefix: {}", error))?;
+    let basis = Basis {
+        prefix: &first,
+        hostname: prefix.hostname,
+        cidr: prefix.query.value,
+        root_id: prefix.object.value.number,
+    };
+    let mut state = Resolution {
+        acquisitions: Vec::new(),
+        handles: Vec::new(),
+        leaf_reports: Vec::new(),
+    };
+    state.add_acquisition(first.claims.acquisition)?;
+    let mut groups: Vec<GroupNode> = Vec::new();
+    for files in paths[..group_paths].chunks(2) {
+        let group = read_group(profile, files, &basis, &mut state)?;
+        if groups.iter().any(|known| known.id == group.id) {
+            return Err(String::from("duplicate numeric nested group definition"));
+        }
+        groups.push(group);
+    }
+    let plan = nested_graph::build(&groups, basis.root_id)?;
+    if first.claims.end >= groups[plan.root].start.as_str() {
+        return Err(String::from(
+            "prefix acquisition must end before root group acquisition starts",
+        ));
+    }
+    if supplied_leaves != plan.leaf_order.len() {
+        return Err(String::from(
+            "supplied leaf bundle count differs from the reachable adjacency count",
+        ));
+    }
+    state.leaf_reports = (0..supplied_leaves).map(|_| None).collect();
+    for files in paths[group_paths..].chunks(width) {
+        match profile {
+            Profile::CatalystF0 => read_f0(files, &basis, &groups, &plan, &mut state)?,
+            Profile::EspQfp => read_router(files, &basis, &groups, &plan, &mut state)?,
+        }
+    }
+    if state.leaf_reports.iter().any(|entry| entry.is_none()) {
+        return Err(String::from("nested graph is missing resolved adjacencies"));
+    }
+    let mut report = format!(
+        "rattle-nested-loadbalance-resolution\t1\nreader\tios-xe-ipv4-nested-loadbalance\t1\nprofile\t{}\nmembership-source\t{}\n",
+        name, membership,
+    );
+    write_context(&mut report, &first, prefix.hostname);
+    write_source(&mut report, "prefix", &first);
+    write_evidence(&mut report, &prefix);
+    let _ = writeln!(
+        report,
+        "prefix-join\tloadbalance-id\nroot-group\t{}",
+        basis.root_id
+    );
+    for &index in &plan.group_order {
+        write_group(
+            &mut report,
+            &groups[index],
+            plan.descendants[index],
+            &plan.leaf_order,
+        );
+    }
+    for (ordinal, id) in plan.leaf_order.iter().enumerate() {
+        let evidence = state.leaf_reports[ordinal]
+            .as_ref()
+            .ok_or_else(|| String::from("nested graph is missing resolved adjacencies"))?;
+        let _ = writeln!(report, "adjacency\t{}", id);
+        report.push_str(evidence);
+        let _ = writeln!(report, "end-adjacency\t{}", id);
+    }
+    let _ = writeln!(
+        report,
+        "resolved-groups\t{}\nresolved-edges\t{}\nresolved-adjacencies\t{}\nflow-selection\tunknown\nforwarding\tunknown\ncoverage\tpartial",
+        plan.group_order.len(),
+        plan.edges,
+        plan.leaf_order.len(),
+    );
+    Ok(report)
+}
+
+impl Resolution {
+    fn add_acquisition(&mut self, id: &str) -> Result<(), String> {
+        if self.acquisitions.iter().any(|known| known == id) {
+            return Err(String::from(
+                "nested loadbalance requires globally distinct acquisition identifiers",
+            ));
+        }
+        self.acquisitions.push(String::from(id));
+        Ok(())
+    }
+
+    fn leaf_position(&self, plan: &Plan, id: u64) -> Result<usize, String> {
+        let ordinal = plan
+            .leaf_order
+            .iter()
+            .position(|leaf| *leaf == id)
+            .ok_or_else(|| {
+                String::from("supplied adjacency ID is outside the nested root closure")
+            })?;
+        if self.leaf_reports[ordinal].is_some() {
+            return Err(String::from(
+                "repeated observation for a nested numeric adjacency ID",
+            ));
+        }
+        Ok(ordinal)
+    }
+}
+
+fn read_group(
+    profile: Profile,
+    paths: &[String],
+    basis: &Basis<'_>,
+    state: &mut Resolution,
+) -> Result<GroupNode, String> {
+    let metadata = read_input(&paths[0])?;
+    let capture = read_input(&paths[1])?;
+    let role = profile.group_role();
+    let source =
+        source(role, &metadata, &capture).map_err(|error| format!("{}: {}", role, error))?;
+    check_context(basis.prefix, &source)?;
+    state.add_acquisition(source.claims.acquisition)?;
+    let observed = match profile {
+        Profile::CatalystF0 => nested_loadinfo(&capture),
+        Profile::EspQfp => nested_roster(
+            &capture,
+            basis.cidr,
+            basis.prefix.claims.capture_sha256,
+            basis.root_id,
+        ),
+    }
+    .map_err(|error| format!("{}: {}", role, error))?;
+    if let Some(hostname) = observed.hostname {
+        check_prompt(basis.hostname, hostname)?;
+    }
+    let mut evidence = String::new();
+    write_source(&mut evidence, role, &source);
+    write_nested_detail(&mut evidence, &observed);
+    let edges = observed
+        .members
+        .iter()
+        .map(|member| Edge {
+            kind: member.kind,
+            id: member.id,
+            raw: String::from(member.raw),
+            type_line: member.type_line,
+            id_line: member.line,
+            slots: member.slots,
+        })
+        .collect();
+    Ok(GroupNode {
+        id: observed.number,
+        start: String::from(source.claims.start),
+        end: String::from(source.claims.end),
+        edges,
+        evidence,
+    })
+}
+
+fn read_f0(
+    paths: &[String],
+    basis: &Basis<'_>,
+    groups: &[GroupNode],
+    plan: &Plan,
+    state: &mut Resolution,
+) -> Result<(), String> {
+    let metadata = read_input(&paths[0])?;
+    let capture = read_input(&paths[1])?;
+    let source = source("f0", &metadata, &capture).map_err(|error| format!("f0: {}", error))?;
+    check_context(basis.prefix, &source)?;
+    state.add_acquisition(source.claims.acquisition)?;
+    let observed = f0(&capture).map_err(|error| format!("f0: {}", error))?;
+    check_prompt(basis.hostname, observed.hostname)?;
+    let id = observed.id.value.number;
+    let ordinal = state.leaf_position(plan, id)?;
+    nested_graph::check_leaf_time(groups, id, source.claims.start)?;
+    let mut evidence = String::new();
+    write_source(&mut evidence, "f0", &source);
+    write_f0(&mut evidence, &observed);
+    state.leaf_reports[ordinal] = Some(evidence);
+    Ok(())
+}
+
+fn read_router(
+    paths: &[String],
+    basis: &Basis<'_>,
+    groups: &[GroupNode],
+    plan: &Plan,
+    state: &mut Resolution,
+) -> Result<(), String> {
+    let esp_metadata = read_input(&paths[0])?;
+    let esp_capture = read_input(&paths[1])?;
+    let qfp_metadata = read_input(&paths[2])?;
+    let qfp_capture = read_input(&paths[3])?;
+    let pair = read_pair(&esp_metadata, &esp_capture, &qfp_metadata, &qfp_capture)?;
+    check_context(basis.prefix, &pair.esp_source)?;
+    check_prompt(basis.hostname, pair.esp.hostname)?;
+    state.add_acquisition(pair.esp_source.claims.acquisition)?;
+    state.add_acquisition(pair.qfp_source.claims.acquisition)?;
+    let id = pair.esp.id.value.number;
+    let ordinal = state.leaf_position(plan, id)?;
+    nested_graph::check_leaf_time(groups, id, pair.esp_source.claims.start)?;
+    let handle = pair.esp.handle.value.number;
+    if state.handles.contains(&handle) {
+        return Err(String::from(
+            "nested adjacencies share a numeric ESP hardware handle",
+        ));
+    }
+    state.handles.push(handle);
+    let mut evidence = String::new();
+    write_pair_observations(&mut evidence, &pair);
+    state.leaf_reports[ordinal] = Some(evidence);
+    Ok(())
+}
+
+fn write_group(report: &mut String, group: &GroupNode, descendants: u64, leaf_order: &[u64]) {
+    let _ = writeln!(report, "group\t{}", group.id);
+    report.push_str(&group.evidence);
+    for (ordinal, edge) in group.edges.iter().enumerate() {
+        let slots = match edge.slots {
+            Some(count) => count.to_string(),
+            None => String::from("-"),
+        };
+        let _ = writeln!(
+            report,
+            "edge\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            ordinal,
+            edge.type_line,
+            edge.id_line,
+            edge.kind.name(),
+            edge.raw,
+            edge.id,
+            slots,
+        );
+    }
+    report.push_str("descendant-adjacencies\t");
+    let mut first = true;
+    for (position, id) in leaf_order.iter().enumerate() {
+        if descendants & (1u64 << position) != 0 {
+            if !first {
+                report.push(',');
+            }
+            first = false;
+            let _ = write!(report, "{}", id);
+        }
+    }
+    let _ = writeln!(report, "\nend-group\t{}", group.id);
+}

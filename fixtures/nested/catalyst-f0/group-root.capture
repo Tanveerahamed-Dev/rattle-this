@@ -1,0 +1,10 @@
+branch-f0#show platform software loadinfo switch active f0 index 101
+Number of loadinfo objects: 9
+Index: 0x65, Flags: unknown, Hash Algorithm: , Number of Paths: 3, Number of buckets: 4
+Anti-polarising Factor: 0x8A
+Next Object Type: OBJ_LOADBALANCE, OBJ_ADJACENCY, OBJ_LOADBALANCE
+Next obj handle: 0x7, 7, 0x8
+Hash Buckets: 2, 0, 1, 0
+Color Buckets Map: 0, 0, 0, 0
+aom id: 16, HW handle: (nil)
+branch-f0#
