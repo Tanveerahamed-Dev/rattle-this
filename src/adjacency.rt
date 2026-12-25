@@ -15,7 +15,7 @@ pub(crate) struct Pair<'a> {
     pub(crate) esp_source: Source<'a>,
     pub(crate) qfp_source: Source<'a>,
     pub(crate) esp: Esp<'a>,
-    qfp: Qfp<'a>,
+    pub(crate) qfp: Qfp<'a>,
 }
 
 pub(crate) fn correlate(

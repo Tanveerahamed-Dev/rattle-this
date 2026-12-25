@@ -68,10 +68,16 @@ enum Detail<'a> {
     Roster(Roster<'a>),
 }
 
+pub(crate) struct BucketMap {
+    pub(crate) factor: u64,
+    pub(crate) targets: Vec<(MemberKind, u64)>,
+}
+
 pub(crate) struct Group<'a> {
     pub(crate) number: u64,
     pub(crate) hostname: Option<&'a str>,
     pub(crate) members: Vec<Member<'a>>,
+    pub(crate) bucket_map: Option<BucketMap>,
     detail: Detail<'a>,
 }
 
@@ -116,13 +122,11 @@ fn read_loadinfo(capture: &str, nested: bool) -> Result<Group<'_>, String> {
 
     let factor = reader.esp_field("Anti-polarising Factor:")?;
     expect_next(row.line, factor.line)?;
-    let valid = match factor.value.strip_prefix("0x") {
-        Some(digits) => valid_factor(digits),
-        None => false,
-    };
-    if !valid {
-        return Err(at(factor.line, "invalid loadinfo anti-polarising factor"));
-    }
+    let numeric_factor = factor
+        .value
+        .strip_prefix("0x")
+        .and_then(factor_value)
+        .ok_or_else(|| at(factor.line, "invalid loadinfo anti-polarising factor"))?;
     let types = reader.esp_field("Next Object Type:")?;
     expect_next(factor.line, types.line)?;
     let type_fields = csv_fields(&types, count)?;
@@ -145,6 +149,7 @@ fn read_loadinfo(capture: &str, nested: bool) -> Result<Group<'_>, String> {
     expect_next(ids.line, hash_field.line)?;
     let hash = csv_fields(&hash_field, buckets)?;
     let mut slots = [0usize; 8];
+    let mut targets = Vec::new();
     for raw in &hash {
         let ordinal = u32_value(raw)
             .ok_or_else(|| at(hash_field.line, "invalid hash bucket ordinal"))?
@@ -156,6 +161,9 @@ fn read_loadinfo(capture: &str, nested: bool) -> Result<Group<'_>, String> {
             ));
         }
         slots[ordinal] += 1;
+        // Ordinals are local to this exact ordered list, even for a shared child.
+        let member = &members[ordinal];
+        targets.push((member.kind, member.id));
     }
     for (ordinal, member) in members.iter_mut().enumerate() {
         if slots[ordinal] == 0 {
@@ -179,6 +187,10 @@ fn read_loadinfo(capture: &str, nested: bool) -> Result<Group<'_>, String> {
         number,
         hostname: Some(hostname),
         members,
+        bucket_map: Some(BucketMap {
+            factor: numeric_factor,
+            targets,
+        }),
         detail: Detail::Loadinfo(Loadinfo {
             query: Field {
                 line: echo.line,
@@ -251,6 +263,7 @@ pub(crate) fn roster<'a>(
         number,
         hostname: None,
         members,
+        bucket_map: None,
         detail: Detail::Roster(Roster {
             prefix,
             digest,
@@ -306,6 +319,7 @@ pub(crate) fn nested_roster<'a>(
         number,
         hostname: None,
         members,
+        bucket_map: None,
         detail: Detail::Roster(Roster {
             prefix,
             digest,
@@ -453,8 +467,11 @@ fn index_fields(text: &str) -> Option<(&str, &str, &str)> {
     Some((group, paths, buckets))
 }
 
-fn valid_factor(digits: &str) -> bool {
-    digits.len() <= 8 && unsigned(digits, 16).is_some()
+fn factor_value(digits: &str) -> Option<u64> {
+    if digits.len() > 8 {
+        return None;
+    }
+    unsigned(digits, 16)
 }
 
 fn csv_fields<'a>(field: &Field<&'a str>, count: usize) -> Result<Vec<&'a str>, String> {

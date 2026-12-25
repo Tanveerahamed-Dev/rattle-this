@@ -1,0 +1,9 @@
+rattle-loadbalance-roster 2
+prefix 203.0.113.0/24
+prefix-sha256 ab756aa23146fd0d8fd37955ac86aa65a03b298e7300ef9876bdeeb3e78d12ed
+root 101
+group 101
+members 3
+member OBJ_ADJACENCY 7
+member OBJ_LOADBALANCE 0x7
+member OBJ_LOADBALANCE 0x8

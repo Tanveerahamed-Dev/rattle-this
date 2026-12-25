@@ -1,0 +1,9 @@
+branch-router#show platform software adjacency fp active index 7
+Number of adjacency objects: 10
+Adjacency id: 0x07 (7)
+Interface: Vlan7, IF index: 27, Link Type: MCP_LINK_IP
+Encap: 02:0:0:0:0:07:02:0:0:0:0:22:08:0
+Encap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500
+Nexthop addr: 192.0.2.7
+aom id: 7, HW handle: 0x207 (created)
+branch-router#
