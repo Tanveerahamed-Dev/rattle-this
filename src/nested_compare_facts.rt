@@ -79,9 +79,8 @@ impl Acquisitions {
 
     pub(crate) fn check_successor(&self, later: &Acquisitions) -> Result<(), String> {
         if self.set == later.set {
-            return Err(String::from(
-                "comparison requires distinct observation sets",
-            ));
+            let message = "comparison requires distinct observation sets";
+            return Err(String::from(message));
         }
         if self.ids.iter().any(|id| later.ids.contains(id)) {
             return Err(String::from(

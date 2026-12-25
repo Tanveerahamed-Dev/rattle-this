@@ -1,8 +1,7 @@
-use std::fmt::Write;
-
 use super::digest;
 use super::nested::{Inputs, observe, prepare};
 use super::nested_compare_facts::{Acquisitions, Adjacency, GroupFacts, Observation, Plane};
+use std::fmt::Write;
 
 pub(crate) fn compare(profile: &str, paths: &[String]) -> Result<String, String> {
     let separator = paths
@@ -30,9 +29,8 @@ pub(crate) fn compare(profile: &str, paths: &[String]) -> Result<String, String>
 
 fn inputs<'a>(profile: &'a str, paths: &'a [String]) -> Result<Inputs<'a>, String> {
     let [source, capture, count, files @ ..] = paths else {
-        return Err(String::from(
-            "each comparison side requires a complete nested observation",
-        ));
+        let message = "each comparison side requires a complete nested observation";
+        return Err(String::from(message));
     };
     prepare(profile, source, capture, count, files)
 }
@@ -127,7 +125,8 @@ fn report(profile: &str, before: &Observation, after: &Observation) -> Result<St
         after.root,
         comparison(before.root == after.root),
     );
-    out.push_str("group-columns\tid\tpresence\tcapture-digest\tmembership\tsequence\tbucket-targets\tfactor\tdescendants\n");
+    out.push_str("group-columns\tid\tpresence\tcapture-digest\tmembership");
+    out.push_str("\tsequence\tbucket-targets\tfactor\tdescendants\n");
     let mut groups = Differences::new();
     for (id, presence) in align(&before.groups, &after.groups) {
         match presence {
@@ -138,7 +137,9 @@ fn report(profile: &str, before: &Observation, after: &Observation) -> Result<St
             }
         }
     }
-    out.push_str("adjacency-columns\tid\tpresence\thardware-handle\nplane-columns\tid\tplane\tcapture-digest\tinterface\tinterface-index-or-uidb\tnext-hop\tmtu\tencapsulation\n");
+    out.push_str("adjacency-columns\tid\tpresence\thardware-handle\n");
+    out.push_str("plane-columns\tid\tplane\tcapture-digest\tinterface");
+    out.push_str("\tinterface-index-or-uidb\tnext-hop\tmtu\tencapsulation\n");
     let mut adjacencies = Differences::new();
     for (id, presence) in align(&before.adjacencies, &after.adjacencies) {
         match presence {
@@ -153,7 +154,8 @@ fn report(profile: &str, before: &Observation, after: &Observation) -> Result<St
     adjacencies.write(&mut out, "adjacencies");
     embed(&mut out, "before", &before.report);
     embed(&mut out, "after", &after.report);
-    out.push_str("identity-continuity\tunknown\nflow-selection\tunknown\nforwarding\tunknown\ncoverage\tpartial\n");
+    out.push_str("identity-continuity\tunknown\nflow-selection\tunknown\n");
+    out.push_str("forwarding\tunknown\ncoverage\tpartial\n");
     Ok(out)
 }
 

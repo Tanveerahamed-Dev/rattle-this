@@ -168,9 +168,9 @@ pub(crate) fn observe(inputs: Inputs<'_>) -> Result<Observation, String> {
     }
     let mut adjacencies = Vec::new();
     for (ordinal, id) in plan.leaf_order.iter().enumerate() {
-        let (evidence, observed) = state.leaves[ordinal]
-            .take()
-            .ok_or_else(|| String::from("nested graph is missing resolved adjacencies"))?;
+        let slot = state.leaves[ordinal].take();
+        let missing = "nested graph is missing resolved adjacencies";
+        let (evidence, observed) = slot.ok_or_else(|| String::from(missing))?;
         let _ = writeln!(report, "adjacency\t{}", id);
         report.push_str(&evidence);
         let _ = writeln!(report, "end-adjacency\t{}", id);
