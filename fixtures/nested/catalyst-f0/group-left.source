@@ -1,0 +1,13 @@
+rattle-adjacency-source 1
+plane loadinfo
+observation-set catalyst-f0-nested-example
+acquisition catalyst-f0-group-left
+issuer synthetic-issuer
+device catalyst-f0-claim
+realm lab-network
+release ios-xe-synthetic
+instance catalyst-f0-context
+routing-context global
+start 2024-02-29T13:00:04Z
+end 2024-02-29T13:00:05Z
+capture-sha256 fba530010d327931328d0b63217b077f272b90815615b5d427fa8ceb6cdfe90f

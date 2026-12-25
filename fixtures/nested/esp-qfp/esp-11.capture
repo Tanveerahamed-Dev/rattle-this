@@ -1,0 +1,9 @@
+branch-router#show platform software adjacency fp active index 11
+Number of adjacency objects: 10
+Adjacency id: 0x0B (11)
+Interface: Vlan11, IF index: 31, Link Type: MCP_LINK_IP
+Encap: 02:0:0:0:0:0B:02:0:0:0:0:22:08:0
+Encap Length: 14, Encap Type: MCP_ET_ARPA, MTU: 1500
+Nexthop addr: 192.0.2.11
+aom id: 7, HW handle: 0x20B (created)
+branch-router#

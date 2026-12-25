@@ -1,0 +1,9 @@
+branch-router# show platform hardware qfp active feature cef-mpls adjacency handle 0x20c
+Adj Type: : IPV4 Adjacency
+Encap Len: : 14
+L3 MTU: : 1500
+Output UIDB: : 32
+Interface Name: Vlan12
+Encap: : 02 00 00 00 00 0C 02 00 00 00 00 22 08 00
+Next Hop Address: : 192.0.2.12
+branch-router#

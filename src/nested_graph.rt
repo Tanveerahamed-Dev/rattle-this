@@ -1,0 +1,182 @@
+use super::loadbalance_group::MemberKind;
+
+pub(crate) struct Edge {
+    pub(crate) kind: MemberKind,
+    pub(crate) id: u64,
+    pub(crate) raw: String,
+    pub(crate) type_line: usize,
+    pub(crate) id_line: usize,
+    pub(crate) slots: Option<usize>,
+}
+
+pub(crate) struct GroupNode {
+    pub(crate) id: u64,
+    pub(crate) start: String,
+    pub(crate) end: String,
+    pub(crate) edges: Vec<Edge>,
+    pub(crate) evidence: String,
+}
+
+enum Target {
+    Group(usize),
+    Adjacency(u64),
+}
+
+pub(crate) struct Plan {
+    pub(crate) root: usize,
+    pub(crate) group_order: Vec<usize>,
+    pub(crate) leaf_order: Vec<u64>,
+    pub(crate) descendants: Vec<u64>,
+    pub(crate) edges: usize,
+}
+
+pub(crate) fn build(groups: &[GroupNode], root_id: u64) -> Result<Plan, String> {
+    let root = group_position(groups, root_id)
+        .ok_or_else(|| String::from("nested root group has no supplied definition"))?;
+    let mut graph = Vec::new();
+    let mut edges = 0;
+    for group in groups {
+        let mut targets = Vec::new();
+        for edge in &group.edges {
+            let target = match edge.kind {
+                MemberKind::Group => {
+                    let index = group_position(groups, edge.id).ok_or_else(|| {
+                        format!("nested group {} has no supplied definition", edge.id)
+                    })?;
+                    Target::Group(index)
+                }
+                MemberKind::Adjacency => Target::Adjacency(edge.id),
+            };
+            targets.push(target);
+        }
+        edges += targets.len();
+        graph.push(targets);
+    }
+    let topological = topological_order(&graph)?;
+    let (group_order, leaf_order) = discover(&graph, root);
+    if group_order.len() != groups.len() {
+        return Err(String::from("nested evidence contains unreachable groups"));
+    }
+    if leaf_order.len() < 2 || leaf_order.len() > 7 * groups.len() + 1 || leaf_order.len() > 57 {
+        return Err(String::from(
+            "nested reachable adjacency count is outside the supported bounds",
+        ));
+    }
+    for (parent, children) in graph.iter().enumerate() {
+        for target in children {
+            if let Target::Group(child) = target {
+                if groups[parent].end >= groups[*child].start {
+                    return Err(String::from(
+                        "parent group acquisition must end before child group starts",
+                    ));
+                }
+            }
+        }
+    }
+    let mut descendants = vec![0u64; groups.len()];
+    for &index in topological.iter().rev() {
+        let mut mask = 0;
+        for target in &graph[index] {
+            match target {
+                Target::Group(child) => mask |= descendants[*child],
+                Target::Adjacency(id) => {
+                    let position = leaf_order
+                        .iter()
+                        .position(|leaf| leaf == id)
+                        .ok_or_else(|| String::from("nested adjacency is outside root closure"))?;
+                    mask |= 1u64 << position;
+                }
+            }
+        }
+        descendants[index] = mask;
+    }
+    Ok(Plan {
+        root,
+        group_order,
+        leaf_order,
+        descendants,
+        edges,
+    })
+}
+
+pub(crate) fn check_leaf_time(groups: &[GroupNode], id: u64, start: &str) -> Result<(), String> {
+    for group in groups {
+        if group
+            .edges
+            .iter()
+            .any(|edge| edge.kind == MemberKind::Adjacency && edge.id == id)
+            && group.end.as_str() >= start
+        {
+            return Err(String::from(
+                "every parent group acquisition must end before its adjacency starts",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn group_position(groups: &[GroupNode], id: u64) -> Option<usize> {
+    groups.iter().position(|group| group.id == id)
+}
+
+fn topological_order(graph: &[Vec<Target>]) -> Result<Vec<usize>, String> {
+    let mut incoming = vec![0usize; graph.len()];
+    for children in graph {
+        for target in children {
+            if let Target::Group(index) = target {
+                incoming[*index] += 1;
+            }
+        }
+    }
+    let mut ordered = Vec::new();
+    for (index, &count) in incoming.iter().enumerate() {
+        if count == 0 {
+            ordered.push(index);
+        }
+    }
+    let mut position = 0;
+    while position < ordered.len() {
+        let index = ordered[position];
+        position += 1;
+        for target in &graph[index] {
+            if let Target::Group(child) = target {
+                incoming[*child] -= 1;
+                if incoming[*child] == 0 {
+                    ordered.push(*child);
+                }
+            }
+        }
+    }
+    if ordered.len() != graph.len() {
+        return Err(String::from("cycle in declared nested loadbalance groups"));
+    }
+    Ok(ordered)
+}
+
+fn discover(graph: &[Vec<Target>], root: usize) -> (Vec<usize>, Vec<u64>) {
+    let mut groups = vec![root];
+    let mut seen = vec![false; graph.len()];
+    seen[root] = true;
+    let mut leaves = Vec::new();
+    let mut position = 0;
+    while position < groups.len() {
+        let index = groups[position];
+        position += 1;
+        for target in &graph[index] {
+            match target {
+                Target::Group(child) => {
+                    if !seen[*child] {
+                        seen[*child] = true;
+                        groups.push(*child);
+                    }
+                }
+                Target::Adjacency(id) => {
+                    if !leaves.contains(id) {
+                        leaves.push(*id);
+                    }
+                }
+            }
+        }
+    }
+    (groups, leaves)
+}

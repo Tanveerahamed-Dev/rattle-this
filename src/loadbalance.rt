@@ -10,27 +10,27 @@ use super::prefix_adjacency::{Layout, parse_prefix, write_evidence};
 use super::read_input;
 
 #[derive(Clone, Copy)]
-enum Profile {
+pub(crate) enum Profile {
     CatalystF0,
     EspQfp,
 }
 
 impl Profile {
-    fn width(self) -> usize {
+    pub(crate) fn width(self) -> usize {
         match self {
             Self::CatalystF0 => 2,
             Self::EspQfp => 4,
         }
     }
 
-    fn layout(self) -> Layout {
+    pub(crate) fn layout(self) -> Layout {
         match self {
             Self::CatalystF0 => Layout::F0Loadbalance,
             Self::EspQfp => Layout::EspLoadbalance,
         }
     }
 
-    fn group_role(self) -> &'static str {
+    pub(crate) fn group_role(self) -> &'static str {
         match self {
             Self::CatalystF0 => "loadinfo",
             Self::EspQfp => "roster",
@@ -258,7 +258,7 @@ fn check_member_source(basis: &Basis<'_>, member: &Source<'_>) -> Result<(), Str
     Ok(())
 }
 
-fn check_context(prefix: &Source<'_>, other: &Source<'_>) -> Result<(), String> {
+pub(crate) fn check_context(prefix: &Source<'_>, other: &Source<'_>) -> Result<(), String> {
     if prefix.observation_set != other.observation_set || !prefix.claims.same_context(&other.claims)
     {
         return Err(String::from(
@@ -268,14 +268,14 @@ fn check_context(prefix: &Source<'_>, other: &Source<'_>) -> Result<(), String> 
     Ok(())
 }
 
-fn check_prompt(prefix: &str, other: &str) -> Result<(), String> {
+pub(crate) fn check_prompt(prefix: &str, other: &str) -> Result<(), String> {
     if prefix != other {
         return Err(String::from("loadbalance capture prompt labels differ"));
     }
     Ok(())
 }
 
-fn write_f0(report: &mut String, entry: &F0<'_>) {
+pub(crate) fn write_f0(report: &mut String, entry: &F0<'_>) {
     let _ = writeln!(
         report,
         "f0-index\t{}\t{}\t{}\t{}\t{}\nf0-handle\t{}\t{}\t(nil)\tcreated\nf0-interface\t{}\t{}\t{}\nf0-next-hop\t{}\t{}\nf0-mtu\t{}\t{}\nf0-encap\t{}\t{}",

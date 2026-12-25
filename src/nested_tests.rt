@@ -1,0 +1,160 @@
+use super::loadbalance_group::{
+    MemberKind, loadinfo, nested_loadinfo, nested_roster, roster, write_nested_detail,
+};
+use super::nested::resolve;
+use super::nested_graph::{Edge, GroupNode, build, check_leaf_time};
+
+const TIMES: [&str; 10] = [
+    "2024-02-29T13:00:00Z",
+    "2024-02-29T13:00:01Z",
+    "2024-02-29T13:00:02Z",
+    "2024-02-29T13:00:03Z",
+    "2024-02-29T13:00:04Z",
+    "2024-02-29T13:00:05Z",
+    "2024-02-29T13:00:06Z",
+    "2024-02-29T13:00:07Z",
+    "2024-02-29T13:00:08Z",
+    "2024-02-29T13:00:09Z",
+];
+const CIDR: &str = "203.0.113.0/24";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn group(id: u64, start: usize, end: usize, children: &[(MemberKind, u64)]) -> GroupNode {
+    GroupNode {
+        id,
+        start: String::from(TIMES[start]),
+        end: String::from(TIMES[end]),
+        edges: children
+            .iter()
+            .map(|(kind, number)| Edge {
+                kind: *kind,
+                id: *number,
+                raw: number.to_string(),
+                type_line: 1,
+                id_line: 1,
+                slots: None,
+            })
+            .collect(),
+        evidence: String::new(),
+    }
+}
+
+fn diamond() -> Vec<GroupNode> {
+    use MemberKind::{Adjacency, Group};
+    vec![
+        group(9, 7, 8, &[(Adjacency, 7), (Adjacency, 12)]),
+        group(101, 2, 3, &[(Group, 7), (Adjacency, 7), (Group, 8)]),
+        group(8, 5, 6, &[(Group, 9), (Adjacency, 11)]),
+        group(7, 4, 5, &[(Group, 9), (Adjacency, 10)]),
+    ]
+}
+
+#[test]
+fn nested_breadth_first_and_descendant_sets_keep_shared_typed_edges() {
+    let groups = diamond();
+    let plan = build(&groups, 101).unwrap();
+    assert_eq!(plan.root, 1);
+    assert_eq!(plan.group_order, vec![1, 3, 2, 0]);
+    assert_eq!(plan.leaf_order, vec![7, 10, 11, 12]);
+    assert_eq!(plan.edges, 9);
+    assert_eq!(plan.descendants, vec![9, 15, 13, 11]);
+}
+
+#[test]
+fn nested_keeps_timing_guards_on_every_incoming_edge() {
+    let mut groups = diamond();
+    assert!(check_leaf_time(&groups, 7, TIMES[8]).is_err());
+    assert!(check_leaf_time(&groups, 7, TIMES[9]).is_ok());
+    assert!(check_leaf_time(&groups, 10, TIMES[6]).is_ok());
+    groups[2].end = String::from(TIMES[7]);
+    let failure = build(&groups, 101).err().unwrap();
+    assert!(failure.contains("parent group acquisition"));
+}
+
+#[test]
+fn nested_detects_cycles_as_graph_errors_and_refuses_unreachable_groups() {
+    use MemberKind::{Adjacency, Group};
+    let cycle = vec![
+        group(7, 2, 3, &[(Group, 8), (Adjacency, 7)]),
+        group(8, 4, 5, &[(Group, 7), (Adjacency, 8)]),
+    ];
+    assert!(build(&cycle, 7).err().unwrap().contains("cycle"));
+    let self_loop = vec![
+        group(7, 2, 3, &[(Group, 7), (Adjacency, 7)]),
+        group(8, 4, 5, &[(Adjacency, 9), (Adjacency, 8)]),
+    ];
+    assert!(build(&self_loop, 7).err().unwrap().contains("cycle"));
+    let mut disconnected = diamond();
+    disconnected.push(group(45, 0, 0, &[(Adjacency, 10), (Adjacency, 12)]));
+    assert!(
+        build(&disconnected, 101)
+            .err()
+            .unwrap()
+            .contains("unreachable")
+    );
+    disconnected[1].edges[0].id = 255;
+    assert!(
+        build(&disconnected, 101)
+            .err()
+            .unwrap()
+            .contains("no supplied definition")
+    );
+}
+
+#[test]
+fn nested_f0_types_preserve_local_order_and_leave_v1_strict() {
+    let capture = "lab#show platform software loadinfo switch active f0 index 101\nNumber of loadinfo objects: 5\nIndex: 0x65, Flags: unknown, Hash Algorithm: , Number of Paths: 2, Number of buckets: 3\nAnti-polarising Factor: 0x1\nNext Object Type: OBJ_LOADBALANCE, OBJ_ADJACENCY\nNext obj handle: 7, 0x7\nHash Buckets: 1, 0, 0\nColor Buckets Map: 0, 0, 0\naom id: 3, HW handle: (nil)\n";
+    assert!(loadinfo(capture).is_err());
+    let group = nested_loadinfo(capture).unwrap();
+    assert!(group.members[0].kind == MemberKind::Group);
+    assert!(group.members[1].kind == MemberKind::Adjacency);
+    assert_eq!(group.members[0].slots, Some(2));
+    assert_eq!(group.members[1].slots, Some(1));
+    let mut rendered = String::new();
+    write_nested_detail(&mut rendered, &group);
+    assert!(rendered.contains(
+        "loadinfo-types\t5\tOBJ_LOADBALANCE,OBJ_ADJACENCY\nloadinfo-members\t6\t7,0x7\n"
+    ));
+}
+
+#[test]
+fn nested_operator_roster_binds_root_and_rejects_same_type_aliases() {
+    let header = format!(
+        "rattle-loadbalance-roster 2\nprefix {}\nprefix-sha256 {}\nroot 0x65\ngroup 101\nmembers 2\n",
+        CIDR, SHA,
+    );
+    let valid = format!(
+        "{}member OBJ_LOADBALANCE 7\nmember OBJ_ADJACENCY 0x7\n",
+        header
+    );
+    assert!(nested_roster(&valid, CIDR, SHA, 101).is_ok());
+    assert!(nested_roster(&valid, CIDR, SHA, 7).is_err());
+    assert!(roster(&valid, CIDR, SHA).is_err());
+    let alias = format!(
+        "{}member OBJ_LOADBALANCE 7\nmember OBJ_LOADBALANCE 0x7\n",
+        header
+    );
+    assert!(nested_roster(&alias, CIDR, SHA, 101).is_err());
+}
+
+#[test]
+fn nested_bounded_arity_is_checked_before_input_reads() {
+    let absent = "not-a-real-fixture";
+    assert!(
+        resolve("catalyst-f0", absent, absent, "02", &[])
+            .unwrap_err()
+            .contains("canonical group count")
+    );
+    let paths = vec![String::from(absent); 6];
+    assert!(
+        resolve("catalyst-f0", absent, absent, "2", &paths)
+            .unwrap_err()
+            .contains("complete bounded group pairs and leaf bundles")
+    );
+    let paths = vec![String::from(absent); 4 + 16 * 4];
+    assert!(
+        resolve("esp-qfp", absent, absent, "2", &paths)
+            .unwrap_err()
+            .contains("complete bounded group pairs and leaf bundles")
+    );
+}

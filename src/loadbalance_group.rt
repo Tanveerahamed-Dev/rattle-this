@@ -9,10 +9,35 @@ const LOADINFO: &str = "show platform software loadinfo switch active f0 index "
 const MIN_MEMBERS: u32 = 2;
 const MAX_MEMBERS: u32 = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberKind {
+    Adjacency,
+    Group,
+}
+
+impl MemberKind {
+    fn parse(text: &str) -> Option<MemberKind> {
+        match text {
+            "OBJ_ADJACENCY" => Some(Self::Adjacency),
+            "OBJ_LOADBALANCE" => Some(Self::Group),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Adjacency => "OBJ_ADJACENCY",
+            Self::Group => "OBJ_LOADBALANCE",
+        }
+    }
+}
+
 pub(crate) struct Member<'a> {
     pub(crate) id: u64,
     pub(crate) raw: &'a str,
     pub(crate) line: usize,
+    pub(crate) type_line: usize,
+    pub(crate) kind: MemberKind,
     pub(crate) slots: Option<usize>,
 }
 
@@ -33,6 +58,7 @@ struct Loadinfo<'a> {
 struct Roster<'a> {
     prefix: &'a str,
     digest: &'a str,
+    root: Option<&'a str>,
     group: &'a str,
     count: &'a str,
 }
@@ -50,6 +76,14 @@ pub(crate) struct Group<'a> {
 }
 
 pub(crate) fn loadinfo(capture: &str) -> Result<Group<'_>, String> {
+    read_loadinfo(capture, false)
+}
+
+pub(crate) fn nested_loadinfo(capture: &str) -> Result<Group<'_>, String> {
+    read_loadinfo(capture, true)
+}
+
+fn read_loadinfo(capture: &str, nested: bool) -> Result<Group<'_>, String> {
     let mut reader = Reader::new(capture)?;
     let (hostname, echo) = reader.echo()?;
     let query = echo
@@ -92,14 +126,20 @@ pub(crate) fn loadinfo(capture: &str) -> Result<Group<'_>, String> {
     let types = reader.esp_field("Next Object Type:")?;
     expect_next(factor.line, types.line)?;
     let type_fields = csv_fields(&types, count)?;
-    if type_fields.iter().any(|kind| *kind != "OBJ_ADJACENCY") {
+    if !nested && type_fields.iter().any(|kind| *kind != "OBJ_ADJACENCY") {
         return Err(at(types.line, "loadinfo requires direct adjacency types"));
+    }
+    let mut kinds = Vec::new();
+    for raw in type_fields {
+        let kind = MemberKind::parse(raw)
+            .ok_or_else(|| at(types.line, "unsupported loadinfo child type"))?;
+        kinds.push(kind);
     }
     let ids = reader.esp_field("Next obj handle:")?;
     expect_next(types.line, ids.line)?;
     let mut members = Vec::new();
-    for raw in csv_fields(&ids, count)? {
-        add_member(&mut members, ids.line, raw)?;
+    for (ordinal, raw) in csv_fields(&ids, count)?.into_iter().enumerate() {
+        add_member(&mut members, kinds[ordinal], types.line, ids.line, raw)?;
     }
     let hash_field = reader.esp_field("Hash Buckets:")?;
     expect_next(ids.line, hash_field.line)?;
@@ -175,14 +215,7 @@ pub(crate) fn roster<'a>(
     cidr: &str,
     prefix_digest: &str,
 ) -> Result<Group<'a>, String> {
-    let records = physical_records(
-        capture,
-        "invalid physical roster line",
-        "paging is not permitted in an operator roster",
-    )?;
-    if records.len() != capture.lines().count() {
-        return Err(String::from("operator roster cannot contain blank records"));
-    }
+    let records = roster_records(capture)?;
     if records.first().map(|row| row.raw) != Some("rattle-loadbalance-roster 1") {
         return Err(String::from("expected rattle-loadbalance-roster 1"));
     }
@@ -206,7 +239,13 @@ pub(crate) fn roster<'a>(
     let mut members = Vec::new();
     for record in records.into_iter().skip(5) {
         let raw = roster_value(Some(&record), "member OBJ_ADJACENCY ")?;
-        add_member(&mut members, record.line, raw)?;
+        add_member(
+            &mut members,
+            MemberKind::Adjacency,
+            record.line,
+            record.line,
+            raw,
+        )?;
     }
     Ok(Group {
         number,
@@ -215,19 +254,105 @@ pub(crate) fn roster<'a>(
         detail: Detail::Roster(Roster {
             prefix,
             digest,
+            root: None,
             group,
             count: count_text,
         }),
     })
 }
 
+pub(crate) fn nested_roster<'a>(
+    capture: &'a str,
+    cidr: &str,
+    prefix_digest: &str,
+    root_id: u64,
+) -> Result<Group<'a>, String> {
+    let records = roster_records(capture)?;
+    if records.first().map(|row| row.raw) != Some("rattle-loadbalance-roster 2") {
+        return Err(String::from("expected rattle-loadbalance-roster 2"));
+    }
+    let prefix = roster_value(records.get(1), "prefix ")?;
+    let digest = roster_value(records.get(2), "prefix-sha256 ")?;
+    if prefix != cidr || digest != prefix_digest {
+        return Err(String::from(
+            "operator roster does not bind the exact prefix capture",
+        ));
+    }
+    let root = roster_value(records.get(3), "root ")?;
+    if positive_index(root) != Some(root_id) {
+        return Err(at(4, "operator roster root differs from the prefix object"));
+    }
+    let group = roster_value(records.get(4), "group ")?;
+    let number = positive_index(group).ok_or_else(|| at(5, "invalid operator roster group ID"))?;
+    let count_text = roster_value(records.get(5), "members ")?;
+    let count =
+        member_count(count_text).ok_or_else(|| at(6, "invalid operator roster member count"))?;
+    if records.len() != 6 + count {
+        return Err(String::from(
+            "operator roster record count differs from its member count",
+        ));
+    }
+    let mut members = Vec::new();
+    for record in records.into_iter().skip(6) {
+        let child = roster_value(Some(&record), "member ")?;
+        let (kind, raw) = child
+            .split_once(' ')
+            .ok_or_else(|| at(record.line, "expected typed operator roster member"))?;
+        let kind = MemberKind::parse(kind)
+            .ok_or_else(|| at(record.line, "unsupported operator roster child type"))?;
+        add_member(&mut members, kind, record.line, record.line, raw)?;
+    }
+    Ok(Group {
+        number,
+        hostname: None,
+        members,
+        detail: Detail::Roster(Roster {
+            prefix,
+            digest,
+            root: Some(root),
+            group,
+            count: count_text,
+        }),
+    })
+}
+
+fn roster_records(capture: &str) -> Result<Vec<Record<'_>>, String> {
+    let records = physical_records(
+        capture,
+        "invalid physical roster line",
+        "paging is not permitted in an operator roster",
+    )?;
+    if records.len() != capture.lines().count() {
+        return Err(String::from("operator roster cannot contain blank records"));
+    }
+    Ok(records)
+}
+
 pub(crate) fn write_detail(report: &mut String, group: &Group<'_>) {
+    write_group_detail(report, group, false);
+}
+
+pub(crate) fn write_nested_detail(report: &mut String, group: &Group<'_>) {
+    write_group_detail(report, group, true);
+}
+
+fn write_group_detail(report: &mut String, group: &Group<'_>, nested: bool) {
     match &group.detail {
         Detail::Loadinfo(info) => {
             let ids: Vec<&str> = group.members.iter().map(|member| member.raw).collect();
+            let types = if nested {
+                let names: Vec<&str> = group
+                    .members
+                    .iter()
+                    .map(|member| member.kind.name())
+                    .collect();
+                csv(&names)
+            } else {
+                String::from("OBJ_ADJACENCY")
+            };
             let _ = writeln!(
                 report,
-                "loadinfo-query\t{}\t{}\nloadinfo-inventory\t{}\t{}\nloadinfo-index\t{}\t{}\t{}\t{}\nloadinfo-factor\t{}\t{}\nloadinfo-types\t{}\tOBJ_ADJACENCY\nloadinfo-members\t{}\t{}\nhash-buckets\t{}\t{}\ncolor-buckets\t{}\t{}\nloadinfo-handle\t{}\t{}\t(nil)",
+                "loadinfo-query\t{}\t{}\nloadinfo-inventory\t{}\t{}\nloadinfo-index\t{}\t{}\t{}\t{}\nloadinfo-factor\t{}\t{}\nloadinfo-types\t{}\t{}\nloadinfo-members\t{}\t{}\nhash-buckets\t{}\t{}\ncolor-buckets\t{}\t{}\nloadinfo-handle\t{}\t{}\t(nil)",
                 info.query.line,
                 info.query.value,
                 info.inventory.line,
@@ -239,6 +364,7 @@ pub(crate) fn write_detail(report: &mut String, group: &Group<'_>) {
                 info.factor.line,
                 info.factor.value,
                 info.types_line,
+                types,
                 info.ids_line,
                 csv(&ids),
                 info.hash.line,
@@ -250,6 +376,14 @@ pub(crate) fn write_detail(report: &mut String, group: &Group<'_>) {
             );
         }
         Detail::Roster(info) => {
+            if let Some(root) = info.root {
+                let _ = writeln!(
+                    report,
+                    "roster-prefix\t2\t{}\nroster-prefix-sha256\t3\t{}\nroster-root\t4\t{}\nroster-group\t5\t{}\nroster-members\t6\t{}\nhash-buckets\tunknown",
+                    info.prefix, info.digest, root, info.group, info.count,
+                );
+                return;
+            }
             let _ = writeln!(
                 report,
                 "roster-prefix\t2\t{}\nroster-prefix-sha256\t3\t{}\nroster-group\t4\t{}\nroster-members\t5\t{}\nhash-buckets\tunknown",
@@ -278,15 +412,26 @@ fn member_count(text: &str) -> Option<usize> {
     Some(number as usize)
 }
 
-fn add_member<'a>(members: &mut Vec<Member<'a>>, line: usize, raw: &'a str) -> Result<(), String> {
+fn add_member<'a>(
+    members: &mut Vec<Member<'a>>,
+    kind: MemberKind,
+    type_line: usize,
+    line: usize,
+    raw: &'a str,
+) -> Result<(), String> {
     let id = positive_index(raw).ok_or_else(|| at(line, "invalid direct member ID"))?;
-    if members.iter().any(|member| member.id == id) {
+    if members
+        .iter()
+        .any(|member| member.kind == kind && member.id == id)
+    {
         return Err(at(line, "duplicate numeric member ID"));
     }
     members.push(Member {
         id,
         raw,
         line,
+        type_line,
+        kind,
         slots: None,
     });
     Ok(())

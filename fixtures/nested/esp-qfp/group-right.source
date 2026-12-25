@@ -1,0 +1,13 @@
+rattle-adjacency-source 1
+plane roster
+observation-set esp-qfp-nested-example
+acquisition esp-qfp-group-right
+issuer synthetic-issuer
+device esp-qfp-claim
+realm lab-network
+release ios-xe-synthetic
+instance esp-qfp-context
+routing-context global
+start 2024-02-29T13:00:05Z
+end 2024-02-29T13:00:06Z
+capture-sha256 300e4a1fe77e4756acfaaa7d02ebc5948bff2b4785b5be2ae93dea332636f325
